@@ -11,6 +11,7 @@ use crate::ipc::{IpcCommand, IpcReply, bind_listener, send_command};
 use crate::model::LauncherMode;
 use crate::providers::AppState;
 use crate::ui::window::KronoUi;
+use crate::util::log_msg;
 use gtk4::prelude::*;
 use gtk4::{Application, gio, glib};
 use std::cell::RefCell;
@@ -18,12 +19,12 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::rc::Rc;
 
 thread_local! {
-    static DAEMON_UI: RefCell<Option<Rc<KronoUi>>> = const { RefCell::new(None) };
+    static ACTIVE_UI: RefCell<Option<Rc<KronoUi>>> = const { RefCell::new(None) };
 }
 
 fn print_usage() {
     eprintln!(
-        "krono - sleek square-edge transparent Wayland launcher\n\n\
+        "krono v{} - sleek square-edge transparent Wayland launcher\n\n\
          Usage:\n\
            krono daemon                          Start background launcher daemon\n\
            krono toggle [--mode <mode>] [query]  Toggle launcher (auto-starts daemon if needed)\n\
@@ -31,8 +32,10 @@ fn print_usage() {
            krono hide                            Hide launcher\n\
            krono reload-theme                    Reload palette.json CSS\n\
            krono dmenu [-p <prompt>] [--allow-custom]  Read stdin lines and print selection\n\
-           krono quit                            Stop running daemon\n\n\
-         Modes: all, apps, windows, clipboard, qr, calc, emoji, ssh, firefox, commands, files, vscode, power"
+           krono quit                            Stop running daemon\n\
+           krono --version | -V                  Show version\n\n\
+         Modes: all, apps, windows, clipboard, qr, calc, emoji, ssh, firefox, commands, files, vscode, power",
+        env!("CARGO_PKG_VERSION")
     );
 }
 
@@ -70,6 +73,9 @@ fn main() {
     match sub {
         "-h" | "--help" | "help" => {
             print_usage();
+        }
+        "-V" | "--version" | "version" => {
+            println!("krono {}", env!("CARGO_PKG_VERSION"));
         }
         "daemon" => run_daemon(),
         "dmenu" => run_dmenu(args.get(1..).unwrap_or(&[])),
@@ -169,6 +175,12 @@ fn run_dmenu(args: &[String]) {
         .collect();
 
     let cfg = load_config();
+    log_msg(&format!(
+        "krono v{} dmenu start lines={} prompt={:?}",
+        env!("CARGO_PKG_VERSION"),
+        lines.len(),
+        prompt
+    ));
     let state = AppState::new(cfg);
     *state.dmenu_lines.write().unwrap() = lines;
     *state.dmenu_prompt.write().unwrap() = prompt;
@@ -181,10 +193,20 @@ fn run_dmenu(args: &[String]) {
 
     let state_cl = state.clone();
     app.connect_activate(move |app| {
-        let ui = KronoUi::new(app, state_cl.clone(), true);
-        ui.show_with_mode(LauncherMode::Dmenu, None);
+        // Retain Rc<KronoUi> for the lifetime of the GTK loop; otherwise weak signal handlers drop immediately.
+        ACTIVE_UI.with(|slot| {
+            if slot.borrow().is_some() {
+                return;
+            }
+            let ui = KronoUi::new(app, state_cl.clone(), true);
+            ui.show_with_mode(LauncherMode::Dmenu, None);
+            *slot.borrow_mut() = Some(ui);
+        });
     });
     app.run_with_args::<&str>(&[]);
+    ACTIVE_UI.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
 }
 
 fn run_daemon() {
@@ -196,6 +218,7 @@ fn run_daemon() {
         }
     };
 
+    log_msg(&format!("krono v{} daemon start", env!("CARGO_PKG_VERSION")));
     let cfg = load_config();
     let state = AppState::new(cfg);
 
@@ -205,7 +228,7 @@ fn run_daemon() {
         .build();
 
     app.connect_activate(move |app| {
-        DAEMON_UI.with(|slot| {
+        ACTIVE_UI.with(|slot| {
             if slot.borrow().is_some() {
                 return;
             }
@@ -223,7 +246,7 @@ fn run_daemon() {
                 if let Ok(cmd) = serde_json::from_str::<IpcCommand>(line.trim()) {
                     let (tx, rx) = std::sync::mpsc::channel::<String>();
                     glib::MainContext::default().invoke(move || {
-                        let resp = DAEMON_UI.with(|slot| {
+                        let resp = ACTIVE_UI.with(|slot| {
                             if let Some(ref ui) = *slot.borrow() {
                                 ui.handle_ipc_command(cmd)
                             } else {
@@ -242,5 +265,8 @@ fn run_daemon() {
     });
 
     app.run_with_args::<&str>(&[]);
+    ACTIVE_UI.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
     let _ = std::fs::remove_file(ipc::socket_path());
 }

@@ -159,6 +159,13 @@ pub fn update_preview(
                     pic.set_margin_top(6);
                     pic.set_margin_bottom(8);
                     container.append(&pic);
+                } else {
+                    let status = Label::new(Some("Invalid thumbnail"));
+                    status.add_css_class("krono-row-sub");
+                    status.set_xalign(0.0);
+                    status.set_margin_top(10);
+                    status.set_margin_bottom(10);
+                    container.append(&status);
                 }
             } else if path.contains("/mnt/") {
                 let status = Label::new(Some("Remote/FUSE mount — thumbnail skipped"));
@@ -197,9 +204,9 @@ pub fn update_preview(
                         return;
                     }
                     log_msg(&format!("thumb spawn seq={seq} kind={media_kind:?} src={src_path}"));
-                    let ok = generate_media_thumb(&src_path, &out_path, media_kind);
+                    let ok = generate_media_thumb(&src_path, &out_path, media_kind, seq, &seq_ref);
                     log_msg(&format!("thumb done seq={seq} ok={ok} out={}", out_path.display()));
-                    if !ok {
+                    if !ok && seq_ref.load(Ordering::SeqCst) == seq {
                         if let Ok(mut s) = failed_set().lock() {
                             s.insert(src_path);
                         }
@@ -369,7 +376,46 @@ fn large_freedesktop_thumb_path(path: &str) -> PathBuf {
     dir.join(format!("{hash}.png"))
 }
 
-fn generate_media_thumb(src: &str, out_png: &Path, kind: MediaKind) -> bool {
+fn run_cancellable_cmd(
+    mut cmd: Command,
+    seq: u64,
+    seq_ref: &AtomicU64,
+    timeout: std::time::Duration,
+) -> bool {
+    let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let start = std::time::Instant::now();
+    loop {
+        if seq_ref.load(Ordering::SeqCst) != seq || start.elapsed() > timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn generate_media_thumb(
+    src: &str,
+    out_png: &Path,
+    kind: MediaKind,
+    seq: u64,
+    seq_ref: &AtomicU64,
+) -> bool {
     if out_png.is_file() {
         return true;
     }
@@ -382,20 +428,17 @@ fn generate_media_thumb(src: &str, out_png: &Path, kind: MediaKind) -> bool {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("thumb");
+    let timeout = std::time::Duration::from_secs(8);
 
     let ok = match kind {
         MediaKind::Pdf => {
             let prefix_path = parent.join(format!(".krono_tmp_{stem}"));
             let generated = parent.join(format!(".krono_tmp_{stem}.png"));
-            let status = Command::new("pdftoppm")
-                .args(["-png", "-f", "1", "-l", "1", "-scale-to", "256", "-singlefile"])
+            let mut cmd = Command::new("pdftoppm");
+            cmd.args(["-png", "-f", "1", "-l", "1", "-scale-to", "256", "-singlefile"])
                 .arg(&abs_src)
-                .arg(&prefix_path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            if status.map(|s| s.success()).unwrap_or(false) && generated.is_file() {
+                .arg(&prefix_path);
+            if run_cancellable_cmd(cmd, seq, seq_ref, timeout) && generated.is_file() {
                 fs::rename(&generated, out_png).is_ok()
             } else {
                 let _ = fs::remove_file(&generated);
@@ -404,34 +447,29 @@ fn generate_media_thumb(src: &str, out_png: &Path, kind: MediaKind) -> bool {
         }
         MediaKind::Video => {
             let tmp_png = parent.join(format!(".krono_tmp_{stem}.png"));
-            let s1 = Command::new("ffmpegthumbnailer")
-                .args(["-i"])
+            let mut c1 = Command::new("ffmpegthumbnailer");
+            c1.args(["-i"])
                 .arg(&abs_src)
                 .arg("-o")
                 .arg(&tmp_png)
-                .args(["-s", "256", "-q", "8"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            if s1.map(|s| s.success()).unwrap_or(false) && tmp_png.is_file() {
+                .args(["-s", "256", "-q", "8"]);
+            if run_cancellable_cmd(c1, seq, seq_ref, timeout) && tmp_png.is_file() {
                 fs::rename(&tmp_png, out_png).is_ok()
-            } else {
-                let s2 = Command::new("ffmpeg")
-                    .args(["-y", "-loglevel", "error", "-ss", "00:00:03", "-i"])
+            } else if seq_ref.load(Ordering::SeqCst) == seq {
+                let mut c2 = Command::new("ffmpeg");
+                c2.args(["-y", "-loglevel", "error", "-ss", "00:00:03", "-i"])
                     .arg(&abs_src)
                     .args(["-frames:v", "1", "-vf", "scale=256:-1"])
-                    .arg(&tmp_png)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-                if s2.map(|s| s.success()).unwrap_or(false) && tmp_png.is_file() {
+                    .arg(&tmp_png);
+                if run_cancellable_cmd(c2, seq, seq_ref, timeout) && tmp_png.is_file() {
                     fs::rename(&tmp_png, out_png).is_ok()
                 } else {
                     let _ = fs::remove_file(&tmp_png);
                     false
                 }
+            } else {
+                let _ = fs::remove_file(&tmp_png);
+                false
             }
         }
     };

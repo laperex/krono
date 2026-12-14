@@ -43,6 +43,7 @@ pub struct KronoUi {
     pub async_pending: Arc<Mutex<Option<(u64, Vec<SearchItem>)>>>,
     pub thumb_seq: Arc<AtomicU64>,
     pub thumb_pending: Arc<Mutex<Option<u64>>>,
+    pub sync_count: Cell<u64>,
     pub dmenu_mode: bool,
 }
 
@@ -218,6 +219,7 @@ impl KronoUi {
             async_pending: Arc::new(Mutex::new(None)),
             thumb_seq: Arc::new(AtomicU64::new(0)),
             thumb_pending: Arc::new(Mutex::new(None)),
+            sync_count: Cell::new(0),
             dmenu_mode,
         });
 
@@ -254,7 +256,7 @@ impl KronoUi {
 
         self.refresh_results();
 
-        if gtk4_layer_shell::is_supported() {
+        if is_wayland_display() && gtk4_layer_shell::is_supported() {
             self.window.set_keyboard_mode(KeyboardMode::Exclusive);
         }
         self.window.set_visible(true);
@@ -265,7 +267,7 @@ impl KronoUi {
     pub fn hide_window(&self) {
         self.action_drawer_open.set(false);
         self.actions_bar.set_visible(false);
-        if gtk4_layer_shell::is_supported() {
+        if is_wayland_display() && gtk4_layer_shell::is_supported() {
             self.window.set_keyboard_mode(KeyboardMode::None);
         }
         self.window.set_visible(false);
@@ -345,6 +347,7 @@ impl KronoUi {
         let is_empty = results.is_empty();
         let indices: Vec<String> = (0..results.len()).map(|i| i.to_string()).collect();
         let idx_refs: Vec<&str> = indices.iter().map(String::as_str).collect();
+        let sync_before = self.sync_count.get();
 
         *self.items.borrow_mut() = results;
         self.string_model
@@ -363,7 +366,9 @@ impl KronoUi {
                     .scroll_to(target_pos, ListScrollFlags::NONE, None);
             }
         }
-        self.sync_selection_ui();
+        if self.sync_count.get() == sync_before {
+            self.sync_selection_ui();
+        }
     }
 
     pub fn merge_async_results(&self, extras: Vec<SearchItem>) {
@@ -381,6 +386,7 @@ impl KronoUi {
     }
 
     pub fn sync_selection_ui(&self) {
+        self.sync_count.set(self.sync_count.get().wrapping_add(1));
         let sel = self.selection.selected() as usize;
         let items = self.items.borrow();
         let cfg = self.state.cfg.read().unwrap();
@@ -472,6 +478,7 @@ impl KronoUi {
             }
             Ok(ExecOutcome::DmenuPrint(line)) => {
                 println!("{line}");
+                let _ = std::io::Write::flush(&mut std::io::stdout());
                 self.hide_window();
             }
             Ok(ExecOutcome::CopyText(_)) | Ok(ExecOutcome::CopyQr(_)) => {
@@ -511,8 +518,14 @@ impl KronoUi {
     }
 }
 
+fn is_wayland_display() -> bool {
+    gdk::Display::default()
+        .map(|d| d.type_().name().contains("Wayland"))
+        .unwrap_or(false)
+}
+
 fn setup_layer_shell(window: &ApplicationWindow, cfg: &crate::config::Config) {
-    if !gtk4_layer_shell::is_supported() {
+    if !is_wayland_display() || !gtk4_layer_shell::is_supported() {
         return;
     }
     window.init_layer_shell();
