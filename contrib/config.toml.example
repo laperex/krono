@@ -1,6 +1,6 @@
 [window]
 width = 1280
-max_height = 580
+max_height = 560
 preview_width = 400
 icon_size = 24
 row_padding_v = 5
@@ -14,8 +14,8 @@ font_family = "Adwaita Sans"
 mono_font_family = "JetBrainsMono Nerd Font"
 font_size = 15
 entry_font_size = 17
-# Opacity from 0.20 (very glassy) to 1.00 (opaque). Leave commented to follow theme-switch palette.json alpha.
-# alpha_override = 0.72
+# Opacity from 0.20 (very glassy) to 1.00 (opaque). Comment out to follow theme-switch palette.json alpha.
+alpha_override = 0.8
 # Background / preview surface color overrides (default #000000; comment out to follow theme-switch palette.json)
 bg_color = "#000000"
 surface_color = "#000000"

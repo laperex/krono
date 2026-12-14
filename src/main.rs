@@ -163,6 +163,7 @@ fn run_dmenu() {
         ui.show_with_mode(LauncherMode::Dmenu, None);
     });
     app.run_with_args::<&str>(&[]);
+    let _ = std::fs::remove_file(ipc::socket_path());
 }
 
 fn run_daemon() {
@@ -220,4 +221,5 @@ fn run_daemon() {
     });
 
     app.run_with_args::<&str>(&[]);
+    let _ = std::fs::remove_file(ipc::socket_path());
 }

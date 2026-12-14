@@ -74,8 +74,12 @@ impl KronoUi {
             {
                 let geom = mon.geometry();
                 if geom.width() > 0 && geom.height() > 0 {
-                    win_w = win_w.min((geom.width() * 85) / 100);
-                    win_h = win_h.min((geom.height() * 82) / 100);
+                    if win_w > geom.width() - 16 {
+                        win_w = (geom.width() - 16).max(320);
+                    }
+                    if win_h > geom.height() - 16 {
+                        win_h = (geom.height() - 16).max(240);
+                    }
                 }
             }
         }
@@ -93,9 +97,10 @@ impl KronoUi {
 
         setup_layer_shell(&window, &cfg);
 
-        // Root shell container (holds background alpha + 1px square border)
+        // Root shell container (holds background alpha + border)
         let shell = GtkBox::new(Orientation::Vertical, 0);
         shell.add_css_class("krono-shell");
+        shell.set_size_request(win_w, win_h);
         shell.set_hexpand(true);
         shell.set_vexpand(true);
 
@@ -149,6 +154,8 @@ impl KronoUi {
         let scroll = ScrolledWindow::new();
         scroll.add_css_class("krono-scroll");
         scroll.set_policy(PolicyType::Never, PolicyType::External);
+        scroll.set_propagate_natural_width(false);
+        scroll.set_propagate_natural_height(false);
         scroll.set_vexpand(true);
         scroll.set_hexpand(true);
         scroll.set_child(Some(&list_view));

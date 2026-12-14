@@ -18,7 +18,11 @@ case "$1" in
         ;;
     restart)
         "$BIN" quit 2>/dev/null || true
-        sleep 0.1
+        for _ in $(seq 1 20); do
+            pgrep -x krono >/dev/null 2>&1 || break
+            sleep 0.05
+        done
+        pkill -x krono 2>/dev/null || true
         exec "$BIN" toggle "${@:2}"
         ;;
     --mode|-m)

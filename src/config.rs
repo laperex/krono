@@ -88,7 +88,7 @@ impl Default for WindowConfig {
     fn default() -> Self {
         Self {
             width: 1280,
-            max_height: 580,
+            max_height: 560,
             preview_width: 400,
             icon_size: 24,
             row_padding_v: 5,
@@ -107,7 +107,7 @@ impl Default for ThemeConfig {
             mono_font_family: "JetBrainsMono Nerd Font".to_string(),
             font_size: 15,
             entry_font_size: 17,
-            alpha_override: None,
+            alpha_override: Some(0.8),
             bg_color: Some("#000000".to_string()),
             surface_color: Some("#000000".to_string()),
             border_color: None,
