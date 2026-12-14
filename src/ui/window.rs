@@ -823,15 +823,22 @@ fn setup_signals(ui: &Rc<KronoUi>) {
         }
 
         if ctrl && (key == gdk::Key::q || key == gdk::Key::Q) {
-            let sel = u.selection.selected() as usize;
-            let val = u
-                .items
-                .borrow()
-                .get(sel)
-                .and_then(|it| it.copy_value.clone())
-                .or_else(|| crate::providers::qr::current_clipboard_text());
-            if let Some(txt) = val {
-                u.show_with_mode(LauncherMode::Qr, Some(txt));
+            if u.base_mode.get() == LauncherMode::Qr {
+                let txt = u.entry.text().to_string();
+                u.show_with_mode(LauncherMode::All, Some(txt));
+            } else {
+                let raw = u.entry.text().to_string();
+                let txt = if !raw.trim().is_empty() {
+                    Some(raw.trim().to_string())
+                } else {
+                    let sel = u.selection.selected() as usize;
+                    u.items
+                        .borrow()
+                        .get(sel)
+                        .and_then(|it| it.copy_value.clone())
+                        .or_else(crate::providers::qr::current_clipboard_text)
+                };
+                u.show_with_mode(LauncherMode::Qr, txt);
             }
             return glib::Propagation::Stop;
         }

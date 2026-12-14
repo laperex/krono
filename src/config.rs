@@ -87,12 +87,12 @@ pub struct CommandsFile {
 impl Default for WindowConfig {
     fn default() -> Self {
         Self {
-            width: 1000,
-            max_height: 540,
-            preview_width: 360,
+            width: 1280,
+            max_height: 580,
+            preview_width: 400,
             icon_size: 24,
             row_padding_v: 5,
-            header_padding_v: 8,
+            header_padding_v: 6,
             anchor_top: false, // dead-center
             top_margin: 90,
         }

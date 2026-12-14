@@ -166,32 +166,8 @@ pub fn query_qr(text: &str, explicit_mode: bool) -> Vec<SearchItem> {
         )];
     }
 
-    // Unified mode: always offer a live "Generate QR" entry whose preview shows the current search text
-    if trimmed.is_empty() {
-        if let Some(clip) = current_clipboard_text() {
-            return vec![build_qr_item(
-                &clip,
-                "Generate QR from clipboard (or type text)",
-                40,
-            )];
-        }
-        return vec![build_qr_item(
-            "https://archlinux.org",
-            "Type text in search bar to generate QR",
-            35,
-        )];
-    }
-
-    let score = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        430
-    } else {
-        45
-    };
-    vec![build_qr_item(
-        trimmed,
-        "Generate QR for current search text · Enter: Copy PNG",
-        score,
-    )]
+    // In unified mode, QR is invoked via Ctrl+Q keybind (or `qr ` prefix)
+    Vec::new()
 }
 
 pub fn execute_qr(payload: &str, action: &str) -> Result<ExecOutcome, String> {
