@@ -144,8 +144,14 @@ impl AppState {
     pub fn ensure_for_mode(&self, mode: LauncherMode) {
         match mode {
             LauncherMode::All => {
-                // Load desktop apps + frecency immediately; PATH commands/SSH/VSCode load async.
-                self.ensure_apps();
+                // Load desktop apps, frecency, and VS Code workspaces; PATH commands/SSH load async.
+                let cfg = self.cfg.read().unwrap().clone();
+                if cfg.behavior.unified_has("apps") || cfg.behavior.unified_has("windows") {
+                    self.ensure_apps();
+                }
+                if cfg.behavior.unified_has("vscode") {
+                    self.ensure_vscode();
+                }
                 self.ensure_frecency();
             }
             LauncherMode::Apps | LauncherMode::Windows => {
@@ -183,17 +189,28 @@ impl AppState {
     pub fn refresh_live_for_mode(&self, mode: LauncherMode) {
         match mode {
             LauncherMode::All => {
-                self.ensure_commands();
-                self.ensure_ssh();
-                self.ensure_vscode();
-                let wins = windows::list_windows();
-                *self.cached_windows.write().unwrap() = wins;
-                if self.cfg.read().unwrap().firefox.enable_fftabs {
+                let cfg = self.cfg.read().unwrap().clone();
+                if cfg.behavior.unified_has("commands") {
+                    self.ensure_commands();
+                }
+                if cfg.behavior.unified_has("ssh") {
+                    self.ensure_ssh();
+                }
+                if cfg.behavior.unified_has("vscode") {
+                    self.ensure_vscode();
+                }
+                if cfg.behavior.unified_has("windows") {
+                    let wins = windows::list_windows();
+                    *self.cached_windows.write().unwrap() = wins;
+                }
+                if cfg.behavior.unified_has("firefox") && cfg.firefox.enable_fftabs {
                     let tabs = firefox::fetch_fftabs();
                     *self.cached_tabs.write().unwrap() = tabs;
                 }
-                let clip = clipboard::load_clipboard_entries(120);
-                *self.cached_clip.write().unwrap() = clip;
+                if cfg.behavior.unified_has("clipboard") {
+                    let clip = clipboard::load_clipboard_entries(120);
+                    *self.cached_clip.write().unwrap() = clip;
+                }
             }
             LauncherMode::Windows => {
                 let wins = windows::list_windows();
@@ -485,72 +502,84 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
         }
         LauncherMode::All => {
             // 1. Instant Calculator / Color / Unit result
-            items.extend(calc::query_calc(q, false));
+            if cfg.behavior.unified_has("calc") {
+                items.extend(calc::query_calc(q, false));
+            }
 
-            // 2. Instant QR for URLs
-            items.extend(qr::query_qr(q, false));
+            // 2. Instant QR
+            if cfg.behavior.unified_has("qr") {
+                items.extend(qr::query_qr(q, false));
+            }
 
             // 3. Open Windows
-            let mut win_bucket = Vec::new();
-            for w in state.cached_windows.read().unwrap().iter() {
-                let hay = format!("{} {} {}", w.title, w.app_id, w.workspace);
-                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                    let boost = if q.is_empty() { 260 } else { 230 };
-                    win_bucket.push(windows::window_to_item(w, &apps_idx, s + boost));
-                }
-            }
-            push_capped(&mut items, win_bucket, if q.is_empty() { 12 } else { 8 });
-
-            // 4. Desktop Applications
-            let mut app_bucket = Vec::new();
-            for a in &apps_idx.apps {
-                let hay = format!("{} {} {} {}", a.name, a.generic_name, a.keywords, a.exec);
-                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                    let boost = 180 + frec.boost(&format!("app:{}", a.id));
-                    app_bucket.push(apps::app_to_item(a, s + boost));
-                }
-            }
-            push_capped(&mut items, app_bucket, if q.is_empty() { 150 } else { 50 });
-
-            // 5. User Commands, Scripts & $PATH Executables
-            let mut cmd_bucket = Vec::new();
-            let cmd_idx = state.commands.read().unwrap();
-            for c in &cmd_idx.user_commands {
-                let hay = format!("{} {} {}", c.name, c.description, c.keywords);
-                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                    if !q.is_empty() || frec.boost(&c.id) > 0 {
-                        cmd_bucket.push(commands::command_to_item(c, s + 145 + frec.boost(&c.id)));
+            if cfg.behavior.unified_has("windows") {
+                let mut win_bucket = Vec::new();
+                for w in state.cached_windows.read().unwrap().iter() {
+                    let hay = format!("{} {} {}", w.title, w.app_id, w.workspace);
+                    if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                        let boost = if q.is_empty() { 260 } else { 230 };
+                        win_bucket.push(windows::window_to_item(w, &apps_idx, s + boost));
                     }
                 }
+                push_capped(&mut items, win_bucket, if q.is_empty() { 12 } else { 8 });
             }
-            if q.chars().count() >= 2 {
-                let mut bin_hits = 0usize;
-                for bin in &cmd_idx.path_bins {
-                    if let Some(s) = fuzzy_score(&mut matcher, &pattern, bin) {
-                        cmd_bucket.push(commands::shell_run_item(bin, s + 85));
-                        bin_hits += 1;
-                        if bin_hits >= 6 {
-                            break;
+
+            // 4. Desktop Applications
+            if cfg.behavior.unified_has("apps") {
+                let mut app_bucket = Vec::new();
+                for a in &apps_idx.apps {
+                    let hay = format!("{} {} {} {}", a.name, a.generic_name, a.keywords, a.exec);
+                    if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                        let boost = 180 + frec.boost(&format!("app:{}", a.id));
+                        app_bucket.push(apps::app_to_item(a, s + boost));
+                    }
+                }
+                push_capped(&mut items, app_bucket, if q.is_empty() { 150 } else { 50 });
+            }
+
+            // 5. User Commands, Scripts & $PATH Executables
+            if cfg.behavior.unified_has("commands") {
+                let mut cmd_bucket = Vec::new();
+                let cmd_idx = state.commands.read().unwrap();
+                for c in &cmd_idx.user_commands {
+                    let hay = format!("{} {} {}", c.name, c.description, c.keywords);
+                    if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                        if !q.is_empty() || frec.boost(&c.id) > 0 {
+                            cmd_bucket.push(commands::command_to_item(c, s + 145 + frec.boost(&c.id)));
                         }
                     }
                 }
+                if q.chars().count() >= 2 {
+                    let mut bin_hits = 0usize;
+                    for bin in &cmd_idx.path_bins {
+                        if let Some(s) = fuzzy_score(&mut matcher, &pattern, bin) {
+                            cmd_bucket.push(commands::shell_run_item(bin, s + 85));
+                            bin_hits += 1;
+                            if bin_hits >= 6 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                push_capped(&mut items, cmd_bucket, if q.is_empty() { 8 } else { 10 });
             }
-            push_capped(&mut items, cmd_bucket, if q.is_empty() { 8 } else { 10 });
 
             // 6. Firefox Open Tabs (fftabs)
-            let mut tab_bucket = Vec::new();
-            for t in state.cached_tabs.read().unwrap().iter() {
-                let hay = format!("{} {}", t.title, t.url);
-                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                    let boost = if q.is_empty() { 110 } else { 155 };
-                    tab_bucket.push(firefox::fftab_to_item(t, s + boost));
+            if cfg.behavior.unified_has("firefox") {
+                let mut tab_bucket = Vec::new();
+                for t in state.cached_tabs.read().unwrap().iter() {
+                    let hay = format!("{} {}", t.title, t.url);
+                    if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                        let boost = if q.is_empty() { 110 } else { 155 };
+                        tab_bucket.push(firefox::fftab_to_item(t, s + boost));
+                    }
                 }
+                push_capped(&mut items, tab_bucket, if q.is_empty() { 6 } else { 8 });
             }
-            push_capped(&mut items, tab_bucket, if q.is_empty() { 6 } else { 8 });
 
             if !q.is_empty() {
-                // 7. Clipboard History (when query >= 2 chars)
-                if q.chars().count() >= 2 {
+                // 7. Clipboard History (only if enabled in unified_modes)
+                if cfg.behavior.unified_has("clipboard") && q.chars().count() >= 2 {
                     let mut clip_bucket = Vec::new();
                     for (idx, c) in state.cached_clip.read().unwrap().iter().enumerate() {
                         if let Some(s) = fuzzy_score(&mut matcher, &pattern, &c.display) {
@@ -562,27 +591,31 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
                 }
 
                 // 8. SSH Hosts
-                let mut ssh_bucket = Vec::new();
-                for h in state.ssh_hosts.read().unwrap().iter() {
-                    let hay = format!("{} {}", h.alias, h.hostname);
-                    if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                        ssh_bucket.push(ssh::ssh_to_item(h, s + 105));
+                if cfg.behavior.unified_has("ssh") {
+                    let mut ssh_bucket = Vec::new();
+                    for h in state.ssh_hosts.read().unwrap().iter() {
+                        let hay = format!("{} {}", h.alias, h.hostname);
+                        if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                            ssh_bucket.push(ssh::ssh_to_item(h, s + 105));
+                        }
                     }
+                    push_capped(&mut items, ssh_bucket, 3);
                 }
-                push_capped(&mut items, ssh_bucket, 3);
 
                 // 9. VS Code Workspaces
-                let mut code_bucket = Vec::new();
-                for w in state.vscode.read().unwrap().iter() {
-                    let hay = format!("{} {}", w.name, w.path);
-                    if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                        code_bucket.push(vscode::vscode_to_item(w, s + 95));
+                if cfg.behavior.unified_has("vscode") {
+                    let mut code_bucket = Vec::new();
+                    for w in state.vscode.read().unwrap().iter() {
+                        let hay = format!("{} {}", w.name, w.path);
+                        if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                            code_bucket.push(vscode::vscode_to_item(w, s + 95));
+                        }
                     }
+                    push_capped(&mut items, code_bucket, 3);
                 }
-                push_capped(&mut items, code_bucket, 3);
 
                 // 10. Emojis & Nerd Glyphs (when query >= 2 chars)
-                if q.chars().count() >= 2 {
+                if cfg.behavior.unified_has("emoji") && q.chars().count() >= 2 {
                     let mut emoji_bucket = Vec::new();
                     for e in emoji::EMOJIS {
                         let hay = format!("{} {} {}", e.name, e.keywords, e.category);
@@ -597,7 +630,7 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
                 }
 
                 // 11. Power actions
-                if q.chars().count() >= 3 {
+                if cfg.behavior.unified_has("power") && q.chars().count() >= 3 {
                     let mut pwr_bucket = Vec::new();
                     for p in power::POWER_ACTIONS {
                         let hay = format!("{} {}", p.title, p.keywords);
@@ -609,7 +642,9 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
                 }
 
                 // 12. Web search fallback
-                items.extend(firefox::web_search_items(q, &cfg));
+                if cfg.behavior.unified_has("firefox") {
+                    items.extend(firefox::web_search_items(q, &cfg));
+                }
             }
         }
     }
@@ -637,10 +672,16 @@ pub fn query_async_extras(cfg: &Config, eff_mode: LauncherMode, sub_query: &str)
             }
         }
         LauncherMode::All => {
-            if cfg.behavior.enable_files_in_unified && q.chars().count() >= 2 {
+            if cfg.behavior.enable_files_in_unified
+                && cfg.behavior.unified_has("files")
+                && q.chars().count() >= 2
+            {
                 extras.extend(files::query_files(q, false, cfg));
             }
-            if cfg.firefox.enable_places_db && q.chars().count() >= 2 {
+            if cfg.behavior.unified_has("firefox")
+                && cfg.firefox.enable_places_db
+                && q.chars().count() >= 2
+            {
                 for p in firefox::query_places_db(q, 5) {
                     extras.push(firefox::place_to_item(&p, 95 + p.visit_count.min(40)));
                 }
@@ -729,5 +770,8 @@ mod tests {
         // Should include at least emoji (🔥) and web fallback, plus apps/commands if present
         assert!(providers.contains("emoji"));
         assert!(providers.contains("firefox"));
+        assert!(!providers.contains("clipboard"));
+        assert!(!Config::default().behavior.unified_has("clipboard"));
+        assert!(!Config::default().behavior.unified_include_dirs);
     }
 }

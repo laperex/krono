@@ -59,6 +59,8 @@ pub fn query_files(raw: &str, explicit_mode: bool, cfg: &Config) -> Vec<SearchIt
     cmd.args(["--max-results", &max_res.to_string(), "--ignore-case"]);
     if explicit_mode {
         cmd.arg("--hidden");
+    } else if !cfg.behavior.unified_include_dirs {
+        cmd.args(["--type", "f"]);
     }
     for ex in &cfg.behavior.fd_exclude {
         cmd.args(["--exclude", ex]);

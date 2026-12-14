@@ -19,39 +19,53 @@ pub fn resolve_vscode_target(vscode_binary: &str) -> (&'static str, &'static str
     }
 }
 
+fn vscode_storage_dirs(vscode_binary: &str) -> (&'static str, Vec<PathBuf>) {
+    let (bin, rel_cfg) = resolve_vscode_target(vscode_binary);
+    let mut dirs = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        let shared = if bin == "code" {
+            ".vscode-shared/sharedStorage"
+        } else {
+            ".vscode-insiders-shared/sharedStorage"
+        };
+        dirs.push(home.join(shared));
+    }
+    if let Some(cfg) = dirs::config_dir() {
+        dirs.push(cfg.join(rel_cfg));
+    }
+    (bin, dirs)
+}
+
 pub fn load_vscode_workspaces(vscode_binary: &str) -> Vec<VscodeWorkspace> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let Some(cfg) = dirs::config_dir() else {
-        return out;
-    };
+    let (bin, dirs) = vscode_storage_dirs(vscode_binary);
 
-    let (bin, rel_dir) = resolve_vscode_target(vscode_binary);
-    let dir = cfg.join(rel_dir);
-
-    // 1. Modern VS Code stores recent paths in state.vscdb (ItemTable key: history.recentlyOpenedPathsList)
-    let db = dir.join("state.vscdb");
-    if db.is_file() {
-        if let Ok(conn) = Connection::open_with_flags(
-            &db,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            if let Ok(raw) = conn.query_row::<String, _, _>(
-                "SELECT value FROM ItemTable WHERE key = 'history.recentlyOpenedPathsList'",
-                [],
-                |row| row.get(0),
+    for dir in dirs {
+        // 1. Modern VS Code stores recent paths in state.vscdb (ItemTable key: history.recentlyOpenedPathsList)
+        let db = dir.join("state.vscdb");
+        if db.is_file() {
+            if let Ok(conn) = Connection::open_with_flags(
+                &db,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             ) {
-                collect_from_json(&raw, bin, &mut seen, &mut out);
+                if let Ok(raw) = conn.query_row::<String, _, _>(
+                    "SELECT value FROM ItemTable WHERE key = 'history.recentlyOpenedPathsList'",
+                    [],
+                    |row| row.get(0),
+                ) {
+                    collect_from_json(&raw, bin, &mut seen, &mut out);
+                }
             }
         }
-    }
 
-    // 2. Fallback: storage.json
-    let sj = dir.join("storage.json");
-    if let Ok(raw) = fs::read_to_string(&sj) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(sub) = v.get("openedPathsList") {
-                collect_from_json(&sub.to_string(), bin, &mut seen, &mut out);
+        // 2. Fallback: storage.json
+        let sj = dir.join("storage.json");
+        if let Ok(raw) = fs::read_to_string(&sj) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(sub) = v.get("openedPathsList") {
+                    collect_from_json(&sub.to_string(), bin, &mut seen, &mut out);
+                }
             }
         }
     }
@@ -162,5 +176,8 @@ mod tests {
             ("code", "Code/User/globalStorage")
         );
         assert_eq!(crate::config::Config::default().vscode_binary, "code-insiders");
+        let (bin, dirs) = vscode_storage_dirs("code-insiders");
+        assert_eq!(bin, "code-insiders");
+        assert!(dirs.iter().any(|d| d.ends_with(".vscode-insiders-shared/sharedStorage")));
     }
 }

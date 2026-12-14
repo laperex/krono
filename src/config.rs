@@ -52,6 +52,8 @@ pub struct BehaviorConfig {
     pub renderer: String,
     pub script_dirs: Vec<String>,
     pub enable_files_in_unified: bool,
+    pub unified_include_dirs: bool,
+    pub unified_modes: Vec<String>,
     pub fd_search_dir: String,
     pub fd_max_results_unified: usize,
     pub fd_exclude: Vec<String>,
@@ -132,6 +134,19 @@ impl Default for BehaviorConfig {
                 "~/.local/bin".to_string(),
             ],
             enable_files_in_unified: true,
+            unified_include_dirs: false,
+            unified_modes: vec![
+                "calc".into(),
+                "windows".into(),
+                "apps".into(),
+                "commands".into(),
+                "firefox".into(),
+                "ssh".into(),
+                "vscode".into(),
+                "emoji".into(),
+                "power".into(),
+                "files".into(),
+            ],
             fd_search_dir: "~".to_string(),
             fd_max_results_unified: 10,
             fd_exclude: vec![
@@ -143,6 +158,14 @@ impl Default for BehaviorConfig {
                 "mnt".into(),
             ],
         }
+    }
+}
+
+impl BehaviorConfig {
+    pub fn unified_has(&self, mode: &str) -> bool {
+        self.unified_modes
+            .iter()
+            .any(|m| m.trim().eq_ignore_ascii_case(mode))
     }
 }
 
