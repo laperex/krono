@@ -124,7 +124,7 @@ pub fn vscode_to_item(ws: &VscodeWorkspace, score: i64) -> SearchItem {
         title: ws.name.clone(),
         subtitle: format!("{} · {}", ws.binary, ws.path),
         icon: IconSource::ThemeName(if ws.binary == "code-insiders" {
-            "visual-studio-code-insiders".into()
+            "vscode-insiders".into()
         } else {
             "visual-studio-code".into()
         }),
@@ -179,5 +179,14 @@ mod tests {
         let (bin, dirs) = vscode_storage_dirs("code-insiders");
         assert_eq!(bin, "code-insiders");
         assert!(dirs.iter().any(|d| d.ends_with(".vscode-insiders-shared/sharedStorage")));
+        let item = vscode_to_item(
+            &VscodeWorkspace {
+                name: "krono".into(),
+                path: "/home/laperex/Programming/krono".into(),
+                binary: "code-insiders",
+            },
+            100,
+        );
+        assert_eq!(item.icon, IconSource::ThemeName("vscode-insiders".into()));
     }
 }
