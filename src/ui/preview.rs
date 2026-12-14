@@ -2,13 +2,12 @@ use crate::model::{MediaKind, PreviewContent};
 use crate::providers::files::resolve_file_preview;
 use crate::providers::qr::render_qr_texture;
 use crate::util::log_msg;
-use gtk4::gdk::subclass::prelude::*;
+use gtk4::gdk_pixbuf::{InterpType, Pixbuf};
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, ContentFit, DrawingArea, Label, Orientation, Picture, PolicyType,
-    ScrolledWindow, gdk, gio, glib, graphene, gsk,
+    ScrolledWindow, gdk, gio, glib,
 };
-use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,88 +15,52 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-mod imp {
-    use super::*;
+const PREVIEW_MAX_W: i32 = 760;
+const PREVIEW_MAX_H: i32 = 980;
+const MAX_TEX_CACHE: usize = 16;
 
-    #[derive(Default)]
-    pub struct TrilinearPaintable {
-        pub texture: OnceCell<gdk::Texture>,
+fn scale_pixbuf_crisp(pb: &Pixbuf, max_w: i32, max_h: i32) -> Pixbuf {
+    let w = pb.width();
+    let h = pb.height();
+    if w <= 0 || h <= 0 || (w <= max_w && h <= max_h) {
+        return pb.clone();
     }
-
-    #[glib::object_subclass]
-    impl ObjectSubclass for TrilinearPaintable {
-        const NAME: &'static str = "KronoTrilinearPaintable";
-        type Type = super::TrilinearPaintable;
-        type Interfaces = (gdk::Paintable,);
-    }
-
-    impl ObjectImpl for TrilinearPaintable {}
-
-    impl PaintableImpl for TrilinearPaintable {
-        fn flags(&self) -> gdk::PaintableFlags {
-            gdk::PaintableFlags::STATIC_CONTENTS | gdk::PaintableFlags::STATIC_SIZE
-        }
-
-        fn intrinsic_width(&self) -> i32 {
-            self.texture.get().map(|t| t.width()).unwrap_or(0)
-        }
-
-        fn intrinsic_height(&self) -> i32 {
-            self.texture.get().map(|t| t.height()).unwrap_or(0)
-        }
-
-        fn intrinsic_aspect_ratio(&self) -> f64 {
-            self.texture
-                .get()
-                .map(|t| t.width() as f64 / t.height().max(1) as f64)
-                .unwrap_or(0.0)
-        }
-
-        fn snapshot(&self, snapshot: &gdk::Snapshot, width: f64, height: f64) {
-            if width <= 0.0 || height <= 0.0 {
-                return;
-            }
-            if let (Some(tex), Some(gtk_snap)) =
-                (self.texture.get(), snapshot.downcast_ref::<gtk4::Snapshot>())
-            {
-                let bounds = graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
-                gtk_snap.append_scaled_texture(tex, gsk::ScalingFilter::Trilinear, &bounds);
-            }
-        }
-    }
+    let scale = (max_w as f64 / w as f64).min(max_h as f64 / h as f64);
+    let nw = ((w as f64 * scale).round() as i32).max(1);
+    let nh = ((h as f64 * scale).round() as i32).max(1);
+    pb.scale_simple(nw, nh, InterpType::Hyper)
+        .unwrap_or_else(|| pb.clone())
 }
 
-glib::wrapper! {
-    pub struct TrilinearPaintable(ObjectSubclass<imp::TrilinearPaintable>)
-        @implements gdk::Paintable;
-}
-
-impl TrilinearPaintable {
-    pub fn new(tex: gdk::Texture) -> Self {
-        let obj: Self = glib::Object::new();
-        let _ = obj.imp().texture.set(tex);
-        obj
-    }
-}
-
+/// Decodes via GdkPixbuf + Lanczos/Hyper downscaling directly to avoid libglycin bloat.
 fn load_crisp_texture(path: &Path) -> Option<gdk::Texture> {
     let is_svg = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("svg"))
         .unwrap_or(false);
-    if is_svg {
-        if let Ok(pb) = gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 1024, 1024, true) {
-            return Some(gdk::Texture::for_pixbuf(&pb));
-        }
+    let pb = if is_svg {
+        Pixbuf::from_file_at_scale(path, PREVIEW_MAX_W, PREVIEW_MAX_H, true).ok()?
+    } else {
+        let raw = Pixbuf::from_file(path).ok()?;
+        scale_pixbuf_crisp(&raw, PREVIEW_MAX_W, PREVIEW_MAX_H)
+    };
+    Some(gdk::Texture::for_pixbuf(&pb))
+}
+
+fn cache_insert_bounded(
+    tex_cache: &mut HashMap<String, gdk::Texture>,
+    key: String,
+    tex: gdk::Texture,
+) {
+    if tex_cache.len() >= MAX_TEX_CACHE {
+        tex_cache.clear();
     }
-    let f = gio::File::for_path(path);
-    gdk::Texture::from_file(&f).ok()
+    tex_cache.insert(key, tex);
 }
 
 fn make_crisp_picture(tex: &gdk::Texture) -> Picture {
-    let paintable = TrilinearPaintable::new(tex.clone());
-    let pic = Picture::for_paintable(&paintable);
+    let pic = Picture::for_paintable(tex);
     pic.set_can_shrink(true);
     pic.set_content_fit(ContentFit::Contain);
     pic.set_hexpand(true);
@@ -186,12 +149,44 @@ pub fn update_preview(
             let tex = if let Some(cached) = tex_cache.get(path) {
                 Some(cached.clone())
             } else if let Some(t) = load_crisp_texture(Path::new(path)) {
-                tex_cache.insert(path.clone(), t.clone());
+                cache_insert_bounded(tex_cache, path.clone(), t.clone());
                 Some(t)
             } else {
                 None
             };
 
+            if let Some(t) = tex {
+                container.set_visible(true);
+                container.append(&make_crisp_picture(&t));
+            } else {
+                container.set_visible(false);
+            }
+        }
+        PreviewContent::ClipboardImage { id } => {
+            let key = format!("clipimg:{id}");
+            let tex = if let Some(cached) = tex_cache.get(&key) {
+                Some(cached.clone())
+            } else {
+                let decoded = Command::new("cliphist")
+                    .args(["decode", id])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success() && !o.stdout.is_empty());
+                if let Some(out) = decoded {
+                    let bytes = glib::Bytes::from_owned(out.stdout);
+                    let stream = gio::MemoryInputStream::from_bytes(&bytes);
+                    if let Ok(raw) = Pixbuf::from_stream(&stream, gio::Cancellable::NONE) {
+                        let scaled = scale_pixbuf_crisp(&raw, PREVIEW_MAX_W, PREVIEW_MAX_H);
+                        let t = gdk::Texture::for_pixbuf(&scaled);
+                        cache_insert_bounded(tex_cache, key, t.clone());
+                        Some(t)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
             if let Some(t) = tex {
                 container.set_visible(true);
                 container.append(&make_crisp_picture(&t));
@@ -210,7 +205,7 @@ pub fn update_preview(
                 let tex = if let Some(cached) = tex_cache.get(&key) {
                     Some(cached.clone())
                 } else if let Some(t) = load_crisp_texture(&thumb_path) {
-                    tex_cache.insert(key, t.clone());
+                    cache_insert_bounded(tex_cache, key, t.clone());
                     Some(t)
                 } else {
                     log_msg(&format!("thumb texture load failed: {}", thumb_path.display()));

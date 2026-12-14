@@ -115,6 +115,9 @@ pub enum PreviewContent {
         id: String,
         fallback_text: String,
     },
+    ClipboardImage {
+        id: String,
+    },
     Text {
         heading: String,
         body: String,

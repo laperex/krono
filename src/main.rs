@@ -98,6 +98,7 @@ fn main() {
             }
         }
         "show" | "toggle" => {
+            kill_active_dmenu();
             let (mode, query) = parse_mode_and_query(args.get(1..).unwrap_or(&[]));
             let cmd = if sub == "show" {
                 IpcCommand::Show {
@@ -135,12 +136,72 @@ fn main() {
             }
         }
         _ => {
+            kill_active_dmenu();
             let (mode, query) = parse_mode_and_query(args.as_slice());
             let cmd = IpcCommand::Toggle { mode, query };
             if let Err(e) = send_command(&cmd) {
                 eprintln!("{e}");
                 std::process::exit(1);
             }
+        }
+    }
+}
+
+fn dmenu_pid_path() -> std::path::PathBuf {
+    dirs::runtime_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+        .join("krono-dmenu.pid")
+}
+
+fn kill_active_dmenu() {
+    let path = dmenu_pid_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        let _ = std::fs::remove_file(&path);
+        return;
+    };
+    if pid == std::process::id() {
+        return;
+    }
+    let comm_ok = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .map(|c| c.trim().starts_with("krono"))
+        .unwrap_or(false);
+    if comm_ok {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+fn apply_renderer_env(cfg: &crate::config::Config) {
+    if std::env::var_os("GSK_RENDERER").is_some() {
+        return;
+    }
+    let mode = cfg.behavior.renderer.trim().to_ascii_lowercase();
+    unsafe {
+        match mode.as_str() {
+            "" | "cairo" => {
+                std::env::set_var("GSK_RENDERER", "cairo");
+                if std::env::var_os("GDK_DISABLE").is_none() {
+                    std::env::set_var("GDK_DISABLE", "vulkan,gl");
+                }
+            }
+            "gl" | "ngl" => {
+                std::env::set_var("GSK_RENDERER", "ngl");
+                if std::env::var_os("GDK_DISABLE").is_none() {
+                    std::env::set_var("GDK_DISABLE", "vulkan");
+                }
+            }
+            "vulkan" => {
+                std::env::set_var("GSK_RENDERER", "vulkan");
+            }
+            _ => {}
         }
     }
 }
@@ -166,6 +227,10 @@ fn run_dmenu(args: &[String]) {
         i += 1;
     }
 
+    // Ensure only one launcher window is open at a time (closes daemon & prior dmenu).
+    kill_active_dmenu();
+    let _ = send_command(&IpcCommand::Hide);
+
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     let lines: Vec<String> = input
@@ -175,12 +240,16 @@ fn run_dmenu(args: &[String]) {
         .collect();
 
     let cfg = load_config();
+    apply_renderer_env(&cfg);
     log_msg(&format!(
         "krono v{} dmenu start lines={} prompt={:?}",
         env!("CARGO_PKG_VERSION"),
         lines.len(),
         prompt
     ));
+    let pid_path = dmenu_pid_path();
+    let _ = std::fs::write(&pid_path, std::process::id().to_string());
+
     let state = AppState::new(cfg);
     *state.dmenu_lines.write().unwrap() = lines;
     *state.dmenu_prompt.write().unwrap() = prompt;
@@ -207,6 +276,7 @@ fn run_dmenu(args: &[String]) {
     ACTIVE_UI.with(|slot| {
         *slot.borrow_mut() = None;
     });
+    let _ = std::fs::remove_file(&pid_path);
 }
 
 fn run_daemon() {
@@ -220,6 +290,7 @@ fn run_daemon() {
 
     log_msg(&format!("krono v{} daemon start", env!("CARGO_PKG_VERSION")));
     let cfg = load_config();
+    apply_renderer_env(&cfg);
     let state = AppState::new(cfg);
 
     let app = Application::builder()

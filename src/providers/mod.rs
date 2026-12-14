@@ -19,7 +19,9 @@ use nucleo_matcher::{Config as MatcherConfig, Matcher, Utf32Str};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
 pub struct FrecencyStore {
@@ -61,6 +63,11 @@ pub struct AppState {
     pub ssh_hosts: RwLock<Vec<ssh::SshHost>>,
     pub vscode: RwLock<Vec<vscode::VscodeWorkspace>>,
     pub frecency: RwLock<FrecencyStore>,
+    apps_loaded: AtomicBool,
+    commands_at: RwLock<Option<Instant>>,
+    ssh_loaded: AtomicBool,
+    vscode_loaded: AtomicBool,
+    frecency_loaded: AtomicBool,
     /// Cached per-open session snapshots for fast keystroke filtering
     pub cached_windows: RwLock<Vec<windows::WindowEntry>>,
     pub cached_tabs: RwLock<Vec<firefox::FftabEntry>>,
@@ -71,20 +78,20 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Lightweight constructor: loads nothing until the active mode actually needs it.
     pub fn new(cfg: Config) -> Arc<Self> {
-        let apps_idx = apps::AppIndex::load();
-        let cmd_idx = commands::CommandIndex::load(&cfg);
-        let ssh_list = ssh::load_ssh_hosts();
-        let code_list = vscode::load_vscode_workspaces();
-        let frecency = FrecencyStore::load();
-
         Arc::new(Self {
             cfg: RwLock::new(cfg),
-            apps: RwLock::new(apps_idx),
-            commands: RwLock::new(cmd_idx),
-            ssh_hosts: RwLock::new(ssh_list),
-            vscode: RwLock::new(code_list),
-            frecency: RwLock::new(frecency),
+            apps: RwLock::new(apps::AppIndex::default()),
+            commands: RwLock::new(commands::CommandIndex::default()),
+            ssh_hosts: RwLock::new(Vec::new()),
+            vscode: RwLock::new(Vec::new()),
+            frecency: RwLock::new(FrecencyStore::default()),
+            apps_loaded: AtomicBool::new(false),
+            commands_at: RwLock::new(None),
+            ssh_loaded: AtomicBool::new(false),
+            vscode_loaded: AtomicBool::new(false),
+            frecency_loaded: AtomicBool::new(false),
             cached_windows: RwLock::new(Vec::new()),
             cached_tabs: RwLock::new(Vec::new()),
             cached_clip: RwLock::new(Vec::new()),
@@ -94,28 +101,133 @@ impl AppState {
         })
     }
 
-    /// Refresh live desktop state (open windows, fftabs, cliphist) when launcher opens.
-    pub fn refresh_live_snapshots(&self) {
-        let wins = windows::list_windows();
-        *self.cached_windows.write().unwrap() = wins;
-
-        let enable_ff = self.cfg.read().unwrap().firefox.enable_fftabs;
-        if enable_ff {
-            let tabs = firefox::fetch_fftabs();
-            *self.cached_tabs.write().unwrap() = tabs;
+    pub fn ensure_apps(&self) {
+        if !self.apps_loaded.swap(true, Ordering::AcqRel) {
+            *self.apps.write().unwrap() = apps::AppIndex::load();
         }
+    }
 
-        let clip = clipboard::load_clipboard_entries(120);
-        *self.cached_clip.write().unwrap() = clip;
+    pub fn ensure_commands(&self) {
+        let stale = self
+            .commands_at
+            .read()
+            .unwrap()
+            .map(|t| t.elapsed() > Duration::from_secs(120))
+            .unwrap_or(true);
+        if stale {
+            let cfg = self.cfg.read().unwrap().clone();
+            *self.commands.write().unwrap() = commands::CommandIndex::load(&cfg);
+            *self.commands_at.write().unwrap() = Some(Instant::now());
+        }
+    }
 
-        // Also reload commands/scripts cleanly in case user added a script
-        let cfg = self.cfg.read().unwrap().clone();
-        *self.commands.write().unwrap() = commands::CommandIndex::load(&cfg);
+    pub fn ensure_ssh(&self) {
+        if !self.ssh_loaded.swap(true, Ordering::AcqRel) {
+            *self.ssh_hosts.write().unwrap() = ssh::load_ssh_hosts();
+        }
+    }
+
+    pub fn ensure_vscode(&self) {
+        if !self.vscode_loaded.swap(true, Ordering::AcqRel) {
+            *self.vscode.write().unwrap() = vscode::load_vscode_workspaces();
+        }
+    }
+
+    pub fn ensure_frecency(&self) {
+        if !self.frecency_loaded.swap(true, Ordering::AcqRel) {
+            *self.frecency.write().unwrap() = FrecencyStore::load();
+        }
+    }
+
+    /// Loads only the indexes required by `mode` before displaying results.
+    pub fn ensure_for_mode(&self, mode: LauncherMode) {
+        match mode {
+            LauncherMode::All => {
+                // Load desktop apps + frecency immediately; PATH commands/SSH/VSCode load async.
+                self.ensure_apps();
+                self.ensure_frecency();
+            }
+            LauncherMode::Apps | LauncherMode::Windows => {
+                self.ensure_apps();
+                self.ensure_frecency();
+            }
+            LauncherMode::Commands => {
+                self.ensure_commands();
+                self.ensure_frecency();
+            }
+            LauncherMode::Ssh => {
+                self.ensure_ssh();
+                self.ensure_frecency();
+            }
+            LauncherMode::Vscode => {
+                self.ensure_vscode();
+            }
+            LauncherMode::Emoji => {
+                self.ensure_frecency();
+            }
+            LauncherMode::Clipboard => {
+                let clip = clipboard::load_clipboard_entries(120);
+                *self.cached_clip.write().unwrap() = clip;
+            }
+            LauncherMode::Calc
+            | LauncherMode::Qr
+            | LauncherMode::Firefox
+            | LauncherMode::Files
+            | LauncherMode::Power
+            | LauncherMode::Dmenu => {}
+        }
+    }
+
+    /// Refresh live desktop state asynchronously for the requested mode.
+    pub fn refresh_live_for_mode(&self, mode: LauncherMode) {
+        match mode {
+            LauncherMode::All => {
+                self.ensure_commands();
+                self.ensure_ssh();
+                self.ensure_vscode();
+                let wins = windows::list_windows();
+                *self.cached_windows.write().unwrap() = wins;
+                if self.cfg.read().unwrap().firefox.enable_fftabs {
+                    let tabs = firefox::fetch_fftabs();
+                    *self.cached_tabs.write().unwrap() = tabs;
+                }
+                let clip = clipboard::load_clipboard_entries(120);
+                *self.cached_clip.write().unwrap() = clip;
+            }
+            LauncherMode::Windows => {
+                let wins = windows::list_windows();
+                *self.cached_windows.write().unwrap() = wins;
+            }
+            LauncherMode::Firefox => {
+                if self.cfg.read().unwrap().firefox.enable_fftabs {
+                    let tabs = firefox::fetch_fftabs();
+                    *self.cached_tabs.write().unwrap() = tabs;
+                }
+            }
+            LauncherMode::Clipboard => {
+                let clip = clipboard::load_clipboard_entries(120);
+                *self.cached_clip.write().unwrap() = clip;
+            }
+            _ => {}
+        }
+    }
+
+    /// Refresh live desktop state synchronously (used after mutating actions like close/delete).
+    pub fn refresh_live_snapshots(&self) {
+        self.refresh_live_for_mode(LauncherMode::All);
+    }
+
+    /// Free per-session transient snapshots when hiding the daemon window.
+    pub fn clear_transient_snapshots(&self) {
+        self.cached_windows.write().unwrap().clear();
+        self.cached_tabs.write().unwrap().clear();
+        self.cached_clip.write().unwrap().clear();
     }
 
     #[allow(dead_code)]
     pub fn reload_apps(&self) {
         *self.apps.write().unwrap() = apps::AppIndex::load();
+        self.apps_loaded.store(true, Ordering::Release);
     }
 }
 
@@ -180,6 +292,7 @@ fn push_capped(dst: &mut Vec<SearchItem>, mut bucket: Vec<SearchItem>, cap: usiz
 
 pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) -> (LauncherMode, String, Vec<SearchItem>) {
     let (eff_mode, sub_query) = detect_prefix_mode(raw_query, base_mode);
+    state.ensure_for_mode(eff_mode);
     let q = sub_query.trim();
     let cfg = state.cfg.read().unwrap().clone();
     let frec = state.frecency.read().unwrap();

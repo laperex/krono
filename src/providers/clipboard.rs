@@ -10,7 +10,7 @@ pub struct ClipEntry {
     pub id: String,
     pub raw_line: String,
     pub display: String,
-    pub thumb_path: Option<String>,
+    pub is_image: bool,
 }
 
 fn thumb_cache_dir() -> PathBuf {
@@ -27,9 +27,6 @@ pub fn load_clipboard_entries(limit: usize) -> Vec<ClipEntry> {
         return Vec::new();
     }
 
-    let cache = thumb_cache_dir();
-    let _ = fs::create_dir_all(&cache);
-
     let text = String::from_utf8_lossy(&out.stdout);
     let mut entries = Vec::new();
 
@@ -37,31 +34,13 @@ pub fn load_clipboard_entries(limit: usize) -> Vec<ClipEntry> {
         let Some((id, rest)) = line.split_once('\t') else {
             continue;
         };
-        let image_ext = detect_binary_image_ext(rest);
-        let thumb_path = if let Some(ref ext) = image_ext {
-            let p = cache.join(format!("{id}.{ext}"));
-            if !p.exists() {
-                if let Ok(dec) = Command::new("cliphist").args(["decode", id]).output() {
-                    if dec.status.success() && !dec.stdout.is_empty() {
-                        let _ = fs::write(&p, &dec.stdout);
-                    }
-                }
-            }
-            if p.exists() {
-                Some(p.to_string_lossy().to_string())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
+        let is_image = detect_binary_image_ext(rest).is_some();
         let display = rest.split_whitespace().collect::<Vec<_>>().join(" ");
         entries.push(ClipEntry {
             id: id.to_string(),
             raw_line: line.to_string(),
             display,
-            thumb_path,
+            is_image,
         });
     }
     entries
@@ -81,10 +60,12 @@ fn detect_binary_image_ext(rest: &str) -> Option<String> {
 }
 
 pub fn clip_to_item(entry: &ClipEntry, score: i64) -> SearchItem {
-    let (icon, preview) = if let Some(ref path) = entry.thumb_path {
+    let (icon, preview) = if entry.is_image {
         (
-            IconSource::FilePath(path.clone()),
-            PreviewContent::Image { path: path.clone() },
+            IconSource::Glyph("󰋩".into()),
+            PreviewContent::ClipboardImage {
+                id: entry.id.clone(),
+            },
         )
     } else {
         (
@@ -109,7 +90,7 @@ pub fn clip_to_item(entry: &ClipEntry, score: i64) -> SearchItem {
         title,
         subtitle: format!("Clipboard #{}", entry.id),
         icon,
-        copy_value: if entry.thumb_path.is_none() {
+        copy_value: if !entry.is_image {
             Some(entry.display.clone())
         } else {
             None
@@ -235,7 +216,7 @@ mod tests {
             id: "42".into(),
             raw_line: "42\thttps://archlinux.org".into(),
             display: "https://archlinux.org".into(),
-            thumb_path: None,
+            is_image: false,
         };
         let it = clip_to_item(&text_entry, 100);
         assert!(matches!(
@@ -248,12 +229,12 @@ mod tests {
             id: "43".into(),
             raw_line: "43\t[[ binary data 10 KiB png 100x100 ]]".into(),
             display: "[[ binary data 10 KiB png 100x100 ]]".into(),
-            thumb_path: Some("/tmp/43.png".into()),
+            is_image: true,
         };
         let img_it = clip_to_item(&img_entry, 100);
         assert!(matches!(
             img_it.preview,
-            PreviewContent::Image { ref path } if path == "/tmp/43.png"
+            PreviewContent::ClipboardImage { ref id } if id == "43"
         ));
     }
 }

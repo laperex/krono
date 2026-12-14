@@ -8,7 +8,7 @@ use gtk4::prelude::*;
 use gtk4::{
     Application, ApplicationWindow, Box as GtkBox, CssProvider, Entry, EventControllerKey,
     IconTheme, Image, Label, ListScrollFlags, ListView, Orientation, PolicyType, ScrolledWindow,
-    SignalListItemFactory, SingleSelection, StringList, StringObject, gdk, gio, glib,
+    SignalListItemFactory, SingleSelection, StringList, StringObject, gdk, glib,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -41,6 +41,8 @@ pub struct KronoUi {
     pub tex_cache: RefCell<HashMap<String, gdk::Texture>>,
     pub query_seq: Arc<AtomicU64>,
     pub async_pending: Arc<Mutex<Option<(u64, Vec<SearchItem>)>>>,
+    pub live_seq: Arc<AtomicU64>,
+    pub live_pending: Arc<Mutex<Option<u64>>>,
     pub thumb_seq: Arc<AtomicU64>,
     pub thumb_pending: Arc<Mutex<Option<u64>>>,
     pub sync_count: Cell<u64>,
@@ -217,6 +219,8 @@ impl KronoUi {
             tex_cache: RefCell::new(HashMap::new()),
             query_seq: Arc::new(AtomicU64::new(0)),
             async_pending: Arc::new(Mutex::new(None)),
+            live_seq: Arc::new(AtomicU64::new(0)),
+            live_pending: Arc::new(Mutex::new(None)),
             thumb_seq: Arc::new(AtomicU64::new(0)),
             thumb_pending: Arc::new(Mutex::new(None)),
             sync_count: Cell::new(0),
@@ -238,9 +242,6 @@ impl KronoUi {
     }
 
     pub fn show_with_mode(&self, mode: LauncherMode, initial_query: Option<String>) {
-        if !self.dmenu_mode {
-            self.state.refresh_live_snapshots();
-        }
         self.base_mode.set(mode);
         self.action_drawer_open.set(false);
         self.actions_bar.set_visible(false);
@@ -262,15 +263,56 @@ impl KronoUi {
         self.window.set_visible(true);
         self.window.present();
         self.entry.grab_focus();
+
+        // Refresh live snapshots asynchronously so window appears instantaneously.
+        if !self.dmenu_mode
+            && matches!(
+                mode,
+                LauncherMode::All | LauncherMode::Windows | LauncherMode::Firefox
+            )
+        {
+            let lseq = self.live_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let state_cl = self.state.clone();
+            let seq_ref = self.live_seq.clone();
+            let pend_ref = self.live_pending.clone();
+            std::thread::spawn(move || {
+                state_cl.refresh_live_for_mode(mode);
+                if seq_ref.load(Ordering::SeqCst) == lseq {
+                    if let Ok(mut slot) = pend_ref.lock() {
+                        *slot = Some(lseq);
+                    }
+                }
+            });
+        }
     }
 
     pub fn hide_window(&self) {
         self.action_drawer_open.set(false);
         self.actions_bar.set_visible(false);
+        self.query_seq.fetch_add(1, Ordering::SeqCst);
+        self.live_seq.fetch_add(1, Ordering::SeqCst);
+        self.thumb_seq.fetch_add(1, Ordering::SeqCst);
+
         if is_wayland_display() && gtk4_layer_shell::is_supported() {
             self.window.set_keyboard_mode(KeyboardMode::None);
         }
         self.window.set_visible(false);
+
+        // Release preview widgets, decoded textures, list items, and transient snapshots.
+        while let Some(ch) = self.preview_box.first_child() {
+            self.preview_box.remove(&ch);
+        }
+        self.preview_box.set_visible(false);
+        {
+            let mut cache = self.tex_cache.borrow_mut();
+            cache.clear();
+            cache.shrink_to_fit();
+        }
+        self.items.borrow_mut().clear();
+        self.string_model
+            .splice(0, self.string_model.n_items(), &[]);
+        self.state.clear_transient_snapshots();
+
         if self.dmenu_mode {
             self.app.quit();
         }
@@ -643,7 +685,17 @@ fn setup_factory(factory: &SignalListItemFactory, ui: &Rc<KronoUi>) {
                     gl.set_visible(false);
                     let mut cache = ui.tex_cache.borrow_mut();
                     let tex = cache.get(p).cloned().or_else(|| {
-                        let t = gdk::Texture::from_file(&gio::File::for_path(p)).ok()?;
+                        let pb = gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(
+                            p,
+                            icon_sz * 2,
+                            icon_sz * 2,
+                            true,
+                        )
+                        .ok()?;
+                        let t = gdk::Texture::for_pixbuf(&pb);
+                        if cache.len() >= 48 {
+                            cache.clear();
+                        }
                         cache.insert(p.clone(), t.clone());
                         Some(t)
                     });
@@ -1029,6 +1081,16 @@ fn start_async_merger(ui: &Rc<KronoUi>) {
         };
         if !u.window.is_visible() {
             return glib::ControlFlow::Continue;
+        }
+        let live_ready = u
+            .live_pending
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(lseq) = live_ready {
+            if lseq == u.live_seq.load(Ordering::SeqCst) {
+                u.refresh_results();
+            }
         }
         let pending = u
             .async_pending

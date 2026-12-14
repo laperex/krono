@@ -1,0 +1,2 @@
+1. if i open Mod+V after Mod+Space, the Mod+V window opens above Mod+Space window. but the Mod+Space window does not close and this window is being focused. intended effect for eg: if i call Mod+B after Mod+Space, while Mod+Space window is open - close the Mod+Space window and launch Mod+B.
+2. 
