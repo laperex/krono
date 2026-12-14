@@ -82,6 +82,7 @@ pub fn update_preview(
     tex_cache: &mut HashMap<String, gtk4::gdk::Texture>,
     thumb_seq: &Arc<AtomicU64>,
     thumb_pending: &Arc<Mutex<Option<u64>>>,
+    clipboard_auto_qr: bool,
 ) {
     let seq = thumb_seq.fetch_add(1, Ordering::SeqCst) + 1;
     while let Some(child) = container.first_child() {
@@ -225,8 +226,13 @@ pub fn update_preview(
             {
                 container.set_visible(false);
             } else {
-                // Only show preview pane once the preview file actually exists.
-                container.set_visible(false);
+                // Preallocate preview pane space while thumbnail generates for existing media files.
+                container.set_visible(true);
+                let spacer = GtkBox::new(Orientation::Vertical, 0);
+                spacer.set_size_request(360, 270);
+                spacer.set_hexpand(true);
+                spacer.set_vexpand(true);
+                container.append(&spacer);
 
                 let src_path = path.clone();
                 let out_path = xx_large_freedesktop_thumb_path(path);
@@ -274,17 +280,19 @@ pub fn update_preview(
             }
             container.set_visible(true);
 
-            if let Ok(mem_tex) = render_qr_texture(full_text.trim(), 440) {
-                let frame = GtkBox::new(Orientation::Vertical, 0);
-                frame.add_css_class("krono-qr-frame");
-                frame.set_halign(Align::Center);
+            if clipboard_auto_qr {
+                if let Ok(mem_tex) = render_qr_texture(full_text.trim(), 440) {
+                    let frame = GtkBox::new(Orientation::Vertical, 0);
+                    frame.add_css_class("krono-qr-frame");
+                    frame.set_halign(Align::Center);
 
-                let pic = Picture::for_paintable(&mem_tex);
-                pic.set_size_request(210, 210);
-                pic.set_content_fit(ContentFit::Contain);
-                pic.set_can_shrink(false);
-                frame.append(&pic);
-                container.append(&frame);
+                    let pic = Picture::for_paintable(&mem_tex);
+                    pic.set_size_request(210, 210);
+                    pic.set_content_fit(ContentFit::Contain);
+                    pic.set_can_shrink(false);
+                    frame.append(&pic);
+                    container.append(&frame);
+                }
             }
 
             let scroll = ScrolledWindow::new();

@@ -27,6 +27,7 @@ border_width = 0
 max_results = 150
 close_on_focus_loss = false
 show_preview_pane = true
+clipboard_auto_qr = false
 renderer = "cairo"
 script_dirs = ["~/.local/bin/scripts", "~/.local/bin"]
 enable_files_in_unified = true

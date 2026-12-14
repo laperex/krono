@@ -433,6 +433,7 @@ impl KronoUi {
         let items = self.items.borrow();
         let cfg = self.state.cfg.read().unwrap();
         let show_prev = cfg.behavior.show_preview_pane;
+        let clipboard_auto_qr = cfg.behavior.clipboard_auto_qr;
         drop(cfg);
 
         if let Some(item) = items.get(sel) {
@@ -444,6 +445,7 @@ impl KronoUi {
                     &mut cache,
                     &self.thumb_seq,
                     &self.thumb_pending,
+                    clipboard_auto_qr,
                 );
             } else {
                 self.preview_box.set_visible(false);

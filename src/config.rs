@@ -47,6 +47,7 @@ pub struct BehaviorConfig {
     pub max_results: usize,
     pub close_on_focus_loss: bool,
     pub show_preview_pane: bool,
+    pub clipboard_auto_qr: bool,
     pub renderer: String,
     pub script_dirs: Vec<String>,
     pub enable_files_in_unified: bool,
@@ -123,6 +124,7 @@ impl Default for BehaviorConfig {
             max_results: 150,
             close_on_focus_loss: false,
             show_preview_pane: true,
+            clipboard_auto_qr: false,
             renderer: "cairo".to_string(),
             script_dirs: vec![
                 "~/.local/bin/scripts".to_string(),

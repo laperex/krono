@@ -185,16 +185,28 @@ pub fn resolve_file_preview(path_str: &str) -> PreviewContent {
     );
 
     if is_img {
-        PreviewContent::Image { path: resolved_str }
+        if p.is_file() {
+            PreviewContent::Image { path: resolved_str }
+        } else {
+            PreviewContent::None
+        }
     } else if is_pdf {
-        PreviewContent::FileMedia {
-            path: resolved_str,
-            kind: MediaKind::Pdf,
+        if p.is_file() {
+            PreviewContent::FileMedia {
+                path: resolved_str,
+                kind: MediaKind::Pdf,
+            }
+        } else {
+            PreviewContent::None
         }
     } else if is_video {
-        PreviewContent::FileMedia {
-            path: resolved_str,
-            kind: MediaKind::Video,
+        if p.is_file() {
+            PreviewContent::FileMedia {
+                path: resolved_str,
+                kind: MediaKind::Video,
+            }
+        } else {
+            PreviewContent::None
         }
     } else if !is_dir {
         if let Some(snippet) = read_text_preview(&p) {
