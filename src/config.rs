@@ -10,6 +10,7 @@ pub struct Config {
     pub behavior: BehaviorConfig,
     pub firefox: FirefoxConfig,
     pub terminal: String,
+    pub vscode_binary: String,
     pub web_search_url: String,
 }
 
@@ -163,6 +164,7 @@ impl Default for Config {
             behavior: BehaviorConfig::default(),
             firefox: FirefoxConfig::default(),
             terminal: "foot".to_string(),
+            vscode_binary: "code-insiders".to_string(),
             web_search_url: "https://duckduckgo.com/?q={query}".to_string(),
         }
     }

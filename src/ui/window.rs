@@ -32,9 +32,11 @@ pub struct KronoUi {
     pub scroll: ScrolledWindow,
     pub preview_box: GtkBox,
     pub actions_bar: GtkBox,
+    pub alt_bar: GtkBox,
     pub css_provider: CssProvider,
     pub state: Arc<AppState>,
     pub base_mode: Cell<LauncherMode>,
+    pub allow_alt_filters: Cell<bool>,
     pub items: RefCell<Vec<SearchItem>>,
     pub action_drawer_open: Cell<bool>,
     pub selected_action_idx: Cell<usize>,
@@ -190,6 +192,12 @@ impl KronoUi {
         actions_bar.set_visible(false);
         shell.append(&actions_bar);
 
+        // Hold-Alt filter mode hint bar (shown in unified mode while Alt is held)
+        let alt_bar = GtkBox::new(Orientation::Horizontal, 0);
+        alt_bar.add_css_class("krono-actions-bar");
+        alt_bar.set_visible(false);
+        shell.append(&alt_bar);
+
         window.set_child(Some(&shell));
 
         let ui = Rc::new(Self {
@@ -206,6 +214,7 @@ impl KronoUi {
             scroll,
             preview_box,
             actions_bar,
+            alt_bar,
             css_provider,
             state,
             base_mode: Cell::new(if dmenu_mode {
@@ -213,6 +222,7 @@ impl KronoUi {
             } else {
                 LauncherMode::All
             }),
+            allow_alt_filters: Cell::new(!dmenu_mode),
             items: RefCell::new(Vec::new()),
             action_drawer_open: Cell::new(false),
             selected_action_idx: Cell::new(0),
@@ -242,9 +252,12 @@ impl KronoUi {
     }
 
     pub fn show_with_mode(&self, mode: LauncherMode, initial_query: Option<String>) {
+        self.allow_alt_filters
+            .set(!self.dmenu_mode && mode == LauncherMode::All);
         self.base_mode.set(mode);
         self.action_drawer_open.set(false);
         self.actions_bar.set_visible(false);
+        self.alt_bar.set_visible(false);
         self.notice_label.set_text("");
         self.notice_label.set_visible(false);
 
@@ -289,6 +302,7 @@ impl KronoUi {
     pub fn hide_window(&self) {
         self.action_drawer_open.set(false);
         self.actions_bar.set_visible(false);
+        self.alt_bar.set_visible(false);
         self.query_seq.fetch_add(1, Ordering::SeqCst);
         self.live_seq.fetch_add(1, Ordering::SeqCst);
         self.thumb_seq.fetch_add(1, Ordering::SeqCst);
@@ -484,6 +498,57 @@ impl KronoUi {
             self.actions_bar.append(&pill);
         }
         self.actions_bar.set_visible(true);
+    }
+
+    pub fn switch_filter_mode(&self, target: LauncherMode) {
+        let next = next_filter_mode(self.base_mode.get(), target);
+        self.base_mode.set(next);
+        self.action_drawer_open.set(false);
+        self.actions_bar.set_visible(false);
+        let ph = next.placeholder();
+        self.entry
+            .set_placeholder_text(if ph.is_empty() { None } else { Some(ph) });
+        self.refresh_results();
+
+        if !self.dmenu_mode
+            && matches!(
+                next,
+                LauncherMode::All | LauncherMode::Windows | LauncherMode::Firefox
+            )
+        {
+            let lseq = self.live_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let state_cl = self.state.clone();
+            let seq_ref = self.live_seq.clone();
+            let pend_ref = self.live_pending.clone();
+            std::thread::spawn(move || {
+                state_cl.refresh_live_for_mode(next);
+                if seq_ref.load(Ordering::SeqCst) == lseq {
+                    if let Ok(mut slot) = pend_ref.lock() {
+                        *slot = Some(lseq);
+                    }
+                }
+            });
+        }
+    }
+
+    pub fn rebuild_alt_bar(&self) {
+        while let Some(ch) = self.alt_bar.first_child() {
+            self.alt_bar.remove(&ch);
+        }
+        let lbl = Label::new(Some("Filter (Alt):"));
+        lbl.add_css_class("krono-hint-label");
+        self.alt_bar.append(&lbl);
+
+        let cur = self.base_mode.get();
+        for &(_key, num, name, mode) in ALT_FILTER_MODES {
+            let pill = Label::new(Some(&format!("{num} {name}")));
+            pill.add_css_class("krono-action-pill");
+            pill.add_css_class("krono-alt-pill");
+            if mode == cur {
+                pill.add_css_class("active");
+            }
+            self.alt_bar.append(&pill);
+        }
     }
 
     pub fn execute_selected(&self, explicit_action: Option<&str>) {
@@ -987,29 +1052,34 @@ fn setup_signals(ui: &Rc<KronoUi>) {
             }
         }
 
+        if u.allow_alt_filters.get() && (key == gdk::Key::Alt_L || key == gdk::Key::Alt_R) {
+            u.rebuild_alt_bar();
+            u.alt_bar.set_visible(true);
+            return glib::Propagation::Proceed;
+        }
+
         if alt {
-            let idx = match key {
-                gdk::Key::_1 => Some(0),
-                gdk::Key::_2 => Some(1),
-                gdk::Key::_3 => Some(2),
-                gdk::Key::_4 => Some(3),
-                gdk::Key::_5 => Some(4),
-                gdk::Key::_6 => Some(5),
-                gdk::Key::_7 => Some(6),
-                gdk::Key::_8 => Some(7),
-                gdk::Key::_9 => Some(8),
-                _ => None,
-            };
-            if let Some(i) = idx {
-                if i < u.string_model.n_items() {
-                    u.selection.set_selected(i);
-                    u.execute_selected(None);
+            if u.allow_alt_filters.get() {
+                if let Some(target_mode) = alt_key_to_filter_mode(key) {
+                    u.switch_filter_mode(target_mode);
+                    u.rebuild_alt_bar();
+                    u.alt_bar.set_visible(true);
                     return glib::Propagation::Stop;
                 }
             }
         }
 
         glib::Propagation::Proceed
+    });
+
+    let ui_weak_rel = Rc::downgrade(ui);
+    key_ctrl.connect_key_released(move |_, key, _, _| {
+        let Some(u) = ui_weak_rel.upgrade() else {
+            return;
+        };
+        if key == gdk::Key::Alt_L || key == gdk::Key::Alt_R {
+            u.alt_bar.set_visible(false);
+        }
     });
 
     ui.window.add_controller(key_ctrl);
@@ -1116,4 +1186,60 @@ fn start_async_merger(ui: &Rc<KronoUi>) {
         }
         glib::ControlFlow::Continue
     });
+}
+
+const ALT_FILTER_MODES: &[(gdk::Key, &str, &str, LauncherMode)] = &[
+    (gdk::Key::_0, "0", "All", LauncherMode::All),
+    (gdk::Key::_1, "1", "Win", LauncherMode::Windows),
+    (gdk::Key::_2, "2", "App", LauncherMode::Apps),
+    (gdk::Key::_3, "3", "Cmd", LauncherMode::Commands),
+    (gdk::Key::_4, "4", "FF", LauncherMode::Firefox),
+    (gdk::Key::_5, "5", "Clip", LauncherMode::Clipboard),
+    (gdk::Key::_6, "6", "File", LauncherMode::Files),
+    (gdk::Key::_7, "7", "Code", LauncherMode::Vscode),
+    (gdk::Key::_8, "8", "SSH", LauncherMode::Ssh),
+    (gdk::Key::_9, "9", "Emoji", LauncherMode::Emoji),
+];
+
+fn alt_key_to_filter_mode(key: gdk::Key) -> Option<LauncherMode> {
+    if let Some(&(_, _, _, m)) = ALT_FILTER_MODES.iter().find(|&&(k, _, _, _)| k == key) {
+        return Some(m);
+    }
+    match key {
+        gdk::Key::KP_0 => Some(LauncherMode::All),
+        gdk::Key::KP_1 => Some(LauncherMode::Windows),
+        gdk::Key::KP_2 => Some(LauncherMode::Apps),
+        gdk::Key::KP_3 => Some(LauncherMode::Commands),
+        gdk::Key::KP_4 => Some(LauncherMode::Firefox),
+        gdk::Key::KP_5 => Some(LauncherMode::Clipboard),
+        gdk::Key::KP_6 => Some(LauncherMode::Files),
+        gdk::Key::KP_7 => Some(LauncherMode::Vscode),
+        gdk::Key::KP_8 => Some(LauncherMode::Ssh),
+        gdk::Key::KP_9 => Some(LauncherMode::Emoji),
+        _ => None,
+    }
+}
+
+fn next_filter_mode(current: LauncherMode, target: LauncherMode) -> LauncherMode {
+    if target != LauncherMode::All && current == target {
+        LauncherMode::All
+    } else {
+        target
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alt_filter_mapping_and_toggle_work() {
+        assert_eq!(alt_key_to_filter_mode(gdk::Key::_1), Some(LauncherMode::Windows));
+        assert_eq!(alt_key_to_filter_mode(gdk::Key::_2), Some(LauncherMode::Apps));
+        assert_eq!(alt_key_to_filter_mode(gdk::Key::_7), Some(LauncherMode::Vscode));
+        assert_eq!(alt_key_to_filter_mode(gdk::Key::_0), Some(LauncherMode::All));
+        assert_eq!(next_filter_mode(LauncherMode::All, LauncherMode::Windows), LauncherMode::Windows);
+        assert_eq!(next_filter_mode(LauncherMode::Windows, LauncherMode::Windows), LauncherMode::All);
+        assert_eq!(next_filter_mode(LauncherMode::Windows, LauncherMode::Apps), LauncherMode::Apps);
+    }
 }

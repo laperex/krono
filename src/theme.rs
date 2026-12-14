@@ -360,6 +360,19 @@ listview.krono-list > row:selected {{
     border-color: {primary};
 }}
 
+.krono-alt-pill {{
+    padding: 3px 8px;
+    margin-right: 6px;
+    font-size: {fs_badge}px;
+}}
+
+.krono-hint-label {{
+    font-family: "{mono}", monospace;
+    color: {muted};
+    font-size: {fs_badge}px;
+    margin-right: 10px;
+}}
+
 .krono-empty {{
     color: {muted};
     font-size: {fs}px;

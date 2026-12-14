@@ -129,7 +129,8 @@ impl AppState {
 
     pub fn ensure_vscode(&self) {
         if !self.vscode_loaded.swap(true, Ordering::AcqRel) {
-            *self.vscode.write().unwrap() = vscode::load_vscode_workspaces();
+            let bin = self.cfg.read().unwrap().vscode_binary.clone();
+            *self.vscode.write().unwrap() = vscode::load_vscode_workspaces(&bin);
         }
     }
 

@@ -12,43 +12,46 @@ pub struct VscodeWorkspace {
     pub binary: &'static str,
 }
 
-pub fn load_vscode_workspaces() -> Vec<VscodeWorkspace> {
+pub fn resolve_vscode_target(vscode_binary: &str) -> (&'static str, &'static str) {
+    match vscode_binary.trim().to_ascii_lowercase().as_str() {
+        "code" => ("code", "Code/User/globalStorage"),
+        _ => ("code-insiders", "Code - Insiders/User/globalStorage"),
+    }
+}
+
+pub fn load_vscode_workspaces(vscode_binary: &str) -> Vec<VscodeWorkspace> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let Some(cfg) = dirs::config_dir() else {
         return out;
     };
 
-    let candidates = [
-        ("code-insiders", cfg.join("Code - Insiders/User/globalStorage")),
-        ("code", cfg.join("Code/User/globalStorage")),
-    ];
+    let (bin, rel_dir) = resolve_vscode_target(vscode_binary);
+    let dir = cfg.join(rel_dir);
 
-    for (bin, dir) in candidates {
-        // 1. Modern VS Code stores recent paths in state.vscdb (ItemTable key: history.recentlyOpenedPathsList)
-        let db = dir.join("state.vscdb");
-        if db.is_file() {
-            if let Ok(conn) = Connection::open_with_flags(
-                &db,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    // 1. Modern VS Code stores recent paths in state.vscdb (ItemTable key: history.recentlyOpenedPathsList)
+    let db = dir.join("state.vscdb");
+    if db.is_file() {
+        if let Ok(conn) = Connection::open_with_flags(
+            &db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            if let Ok(raw) = conn.query_row::<String, _, _>(
+                "SELECT value FROM ItemTable WHERE key = 'history.recentlyOpenedPathsList'",
+                [],
+                |row| row.get(0),
             ) {
-                if let Ok(raw) = conn.query_row::<String, _, _>(
-                    "SELECT value FROM ItemTable WHERE key = 'history.recentlyOpenedPathsList'",
-                    [],
-                    |row| row.get(0),
-                ) {
-                    collect_from_json(&raw, bin, &mut seen, &mut out);
-                }
+                collect_from_json(&raw, bin, &mut seen, &mut out);
             }
         }
+    }
 
-        // 2. Fallback: storage.json
-        let sj = dir.join("storage.json");
-        if let Ok(raw) = fs::read_to_string(&sj) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                if let Some(sub) = v.get("openedPathsList") {
-                    collect_from_json(&sub.to_string(), bin, &mut seen, &mut out);
-                }
+    // 2. Fallback: storage.json
+    let sj = dir.join("storage.json");
+    if let Ok(raw) = fs::read_to_string(&sj) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(sub) = v.get("openedPathsList") {
+                collect_from_json(&sub.to_string(), bin, &mut seen, &mut out);
             }
         }
     }
@@ -142,4 +145,22 @@ pub fn execute_vscode(payload: &str, action: &str) -> Result<ExecOutcome, String
     let cmd = format!("{bin} '{}'", path.replace('\'', "'\\''"));
     spawn_detached_shell(&cmd)?;
     Ok(ExecOutcome::Close)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vscode_target_switches_between_code_and_insiders() {
+        assert_eq!(
+            resolve_vscode_target("code-insiders"),
+            ("code-insiders", "Code - Insiders/User/globalStorage")
+        );
+        assert_eq!(
+            resolve_vscode_target("code"),
+            ("code", "Code/User/globalStorage")
+        );
+        assert_eq!(crate::config::Config::default().vscode_binary, "code-insiders");
+    }
 }

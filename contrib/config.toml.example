@@ -41,4 +41,6 @@ enable_places_db = true
 max_history_results = 15
 
 terminal = "foot"
+# VS Code variant for workspace/folder search and launch: "code-insiders" or "code"
+vscode_binary = "code-insiders"
 web_search_url = "https://duckduckgo.com/?q={query}"
