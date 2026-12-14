@@ -88,6 +88,81 @@ pub fn query_files(raw: &str, explicit_mode: bool, cfg: &Config) -> Vec<SearchIt
 
 pub fn path_to_item(path_str: &str, score: i64) -> SearchItem {
     let p = PathBuf::from(path_str);
+    let name = p
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| path_str.to_string());
+
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_img = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp");
+    let is_pdf = ext == "pdf";
+    let is_video = matches!(
+        ext.as_str(),
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "flv" | "wmv" | "ts"
+    );
+    let is_dir_hint = path_str.ends_with('/') || (ext.is_empty() && p.is_dir());
+
+    let icon = if is_dir_hint {
+        IconSource::ThemeName("folder".into())
+    } else if is_img {
+        IconSource::FilePath(path_str.to_string())
+    } else if is_pdf {
+        IconSource::ThemeName("application-pdf".into())
+    } else if is_video {
+        IconSource::ThemeName("video-x-generic".into())
+    } else {
+        IconSource::ThemeName("text-x-generic".into())
+    };
+
+    SearchItem {
+        id: format!("file:{path_str}"),
+        provider_id: "files",
+        badge: if is_dir_hint {
+            "DIR"
+        } else if is_pdf {
+            "PDF"
+        } else if is_video {
+            "VIDEO"
+        } else {
+            "FILE"
+        },
+        title: name,
+        subtitle: path_str.to_string(),
+        icon,
+        copy_value: Some(path_str.to_string()),
+        payload: path_str.to_string(),
+        score,
+        preview: PreviewContent::LazyFile(path_str.to_string()),
+        actions: vec![
+            ActionSpec {
+                id: "open".into(),
+                label: "Open".into(),
+                shortcut: "Enter".into(),
+                closes_launcher: true,
+            },
+            ActionSpec {
+                id: "terminal".into(),
+                label: "Open Dir in Terminal".into(),
+                shortcut: "Shift+Enter".into(),
+                closes_launcher: true,
+            },
+            ActionSpec {
+                id: "copy".into(),
+                label: "Copy Path".into(),
+                shortcut: "Ctrl+C".into(),
+                closes_launcher: true,
+            },
+        ],
+    }
+}
+
+/// Resolves rich preview content lazily for only the single currently selected file.
+pub fn resolve_file_preview(path_str: &str) -> PreviewContent {
+    let p = PathBuf::from(path_str);
     let is_dir = p.is_dir();
     let name = p
         .file_name()
@@ -105,18 +180,6 @@ pub fn path_to_item(path_str: &str, score: i64) -> SearchItem {
         ext.as_str(),
         "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "flv" | "wmv" | "ts"
     );
-
-    let icon = if is_dir {
-        IconSource::ThemeName("folder".into())
-    } else if is_img {
-        IconSource::FilePath(path_str.to_string())
-    } else if is_pdf {
-        IconSource::ThemeName("application-pdf".into())
-    } else if is_video {
-        IconSource::ThemeName("video-x-generic".into())
-    } else {
-        IconSource::ThemeName("text-x-generic".into())
-    };
 
     let size_str = fs::metadata(&p)
         .map(|m| {
@@ -153,36 +216,36 @@ pub fn path_to_item(path_str: &str, score: i64) -> SearchItem {
         ("Path".into(), path_str.to_string()),
     ];
 
-    let preview = if is_img {
+    if is_img {
         PreviewContent::Image {
             path: path_str.to_string(),
-            heading: name.clone(),
+            heading: name,
             meta,
         }
     } else if is_pdf {
         PreviewContent::FileMedia {
             path: path_str.to_string(),
             kind: MediaKind::Pdf,
-            heading: name.clone(),
+            heading: name,
             meta,
         }
     } else if is_video {
         PreviewContent::FileMedia {
             path: path_str.to_string(),
             kind: MediaKind::Video,
-            heading: name.clone(),
+            heading: name,
             meta,
         }
     } else if !is_dir {
         if let Some(snippet) = read_text_preview(&p) {
             PreviewContent::Text {
-                heading: name.clone(),
+                heading: name,
                 body: snippet,
                 meta,
             }
         } else {
             PreviewContent::Text {
-                heading: name.clone(),
+                heading: name,
                 body: path_str.to_string(),
                 meta,
             }
@@ -190,51 +253,10 @@ pub fn path_to_item(path_str: &str, score: i64) -> SearchItem {
     } else {
         let dir_body = list_dir_preview(&p);
         PreviewContent::Text {
-            heading: name.clone(),
+            heading: name,
             body: dir_body,
             meta,
         }
-    };
-
-    SearchItem {
-        id: format!("file:{path_str}"),
-        provider_id: "files",
-        badge: if is_dir {
-            "DIR"
-        } else if is_pdf {
-            "PDF"
-        } else if is_video {
-            "VIDEO"
-        } else {
-            "FILE"
-        },
-        title: name,
-        subtitle: path_str.to_string(),
-        icon,
-        copy_value: Some(path_str.to_string()),
-        payload: path_str.to_string(),
-        score,
-        preview,
-        actions: vec![
-            ActionSpec {
-                id: "open".into(),
-                label: "Open".into(),
-                shortcut: "Enter".into(),
-                closes_launcher: true,
-            },
-            ActionSpec {
-                id: "terminal".into(),
-                label: "Open Dir in Terminal".into(),
-                shortcut: "Shift+Enter".into(),
-                closes_launcher: true,
-            },
-            ActionSpec {
-                id: "copy".into(),
-                label: "Copy Path".into(),
-                shortcut: "Ctrl+C".into(),
-                closes_launcher: true,
-            },
-        ],
     }
 }
 

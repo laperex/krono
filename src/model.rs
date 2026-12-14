@@ -127,6 +127,7 @@ pub enum PreviewContent {
         heading: String,
         meta: Vec<(String, String)>,
     },
+    LazyFile(String),
     Color {
         hex: String,
         rgb: (u8, u8, u8),

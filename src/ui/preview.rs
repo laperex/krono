@@ -1,5 +1,7 @@
 use crate::model::{MediaKind, PreviewContent};
+use crate::providers::files::resolve_file_preview;
 use crate::providers::qr::render_qr_texture;
+use crate::util::log_msg;
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, ContentFit, DrawingArea, Label, Orientation, Picture};
 use std::collections::{HashMap, HashSet};
@@ -27,7 +29,16 @@ pub fn update_preview(
         container.remove(&child);
     }
 
-    match preview {
+    let resolved;
+    let effective = match preview {
+        PreviewContent::LazyFile(p) => {
+            resolved = resolve_file_preview(p);
+            &resolved
+        }
+        other => other,
+    };
+
+    match effective {
         PreviewContent::None => {
             container.set_visible(false);
             return;
@@ -109,6 +120,10 @@ pub fn update_preview(
             }
             append_meta(container, meta);
         }
+        PreviewContent::LazyFile(_) => {
+            container.set_visible(false);
+            return;
+        }
         PreviewContent::FileMedia {
             path,
             kind,
@@ -123,6 +138,7 @@ pub fn update_preview(
             container.append(&title);
 
             if let Some(thumb_path) = find_existing_freedesktop_thumb(path) {
+                log_msg(&format!("thumb cache hit: {path} -> {}", thumb_path.display()));
                 let key = thumb_path.to_string_lossy().to_string();
                 let tex = if let Some(cached) = tex_cache.get(&key) {
                     Some(cached.clone())
@@ -132,6 +148,7 @@ pub fn update_preview(
                         tex_cache.insert(key, t.clone());
                         Some(t)
                     } else {
+                        log_msg(&format!("thumb texture load failed: {}", thumb_path.display()));
                         None
                     }
                 };
@@ -143,6 +160,13 @@ pub fn update_preview(
                     pic.set_margin_bottom(8);
                     container.append(&pic);
                 }
+            } else if path.contains("/mnt/") {
+                let status = Label::new(Some("Remote/FUSE mount — thumbnail skipped"));
+                status.add_css_class("krono-row-sub");
+                status.set_xalign(0.0);
+                status.set_margin_top(10);
+                status.set_margin_bottom(10);
+                container.append(&status);
             } else if failed_set()
                 .lock()
                 .map(|s| s.contains(path))
@@ -172,7 +196,10 @@ pub fn update_preview(
                     if seq_ref.load(Ordering::SeqCst) != seq {
                         return;
                     }
-                    if !generate_media_thumb(&src_path, &out_path, media_kind) {
+                    log_msg(&format!("thumb spawn seq={seq} kind={media_kind:?} src={src_path}"));
+                    let ok = generate_media_thumb(&src_path, &out_path, media_kind);
+                    log_msg(&format!("thumb done seq={seq} ok={ok} out={}", out_path.display()));
+                    if !ok {
                         if let Ok(mut s) = failed_set().lock() {
                             s.insert(src_path);
                         }
@@ -305,7 +332,11 @@ fn freedesktop_cache_root() -> PathBuf {
 }
 
 fn freedesktop_thumb_hash(path: &str) -> String {
-    let abs = fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    let abs = if path.contains("/mnt/") {
+        PathBuf::from(path)
+    } else {
+        fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path))
+    };
     let abs_str = abs.to_string_lossy();
     let mut uri = String::from("file://");
     for b in abs_str.as_bytes() {

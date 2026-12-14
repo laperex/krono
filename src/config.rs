@@ -135,6 +135,7 @@ impl Default for BehaviorConfig {
                 "target".into(),
                 ".cache".into(),
                 ".cargo".into(),
+                "mnt".into(),
             ],
         }
     }

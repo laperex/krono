@@ -194,35 +194,42 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
         LauncherMode::Dmenu => {
             let lines = state.dmenu_lines.read().unwrap();
             let allow_custom = *state.dmenu_allow_custom.read().unwrap();
+            let mut scored: Vec<(usize, i64)> = Vec::new();
             for (idx, line) in lines.iter().enumerate() {
                 if let Some(s) = fuzzy_score(&mut matcher, &pattern, line) {
-                    let p = std::path::Path::new(line);
-                    if (line.starts_with('/') || line.starts_with("~/")) && p.exists() {
-                        let mut item = files::path_to_item(line, s + 100);
-                        item.id = format!("dmenu:{idx}");
-                        item.provider_id = "dmenu";
-                        item.payload = line.clone();
-                        items.push(item);
-                    } else {
-                        items.push(SearchItem {
-                            id: format!("dmenu:{idx}"),
-                            provider_id: "dmenu",
-                            badge: "pick",
-                            title: line.clone(),
-                            subtitle: String::new(),
-                            icon: IconSource::Glyph("󰄬".into()),
-                            copy_value: Some(line.clone()),
-                            payload: line.clone(),
-                            score: s + 100,
-                            preview: PreviewContent::None,
-                            actions: vec![ActionSpec {
-                                id: "pick".into(),
-                                label: "Select".into(),
-                                shortcut: "Enter".into(),
-                                closes_launcher: true,
-                            }],
-                        });
-                    }
+                    scored.push((idx, s + 100));
+                }
+            }
+            scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            scored.truncate(cfg.behavior.max_results);
+
+            for (idx, score) in scored {
+                let line = &lines[idx];
+                if line.starts_with('/') || line.starts_with("~/") {
+                    let mut item = files::path_to_item(line, score);
+                    item.id = format!("dmenu:{idx}");
+                    item.provider_id = "dmenu";
+                    item.payload = line.clone();
+                    items.push(item);
+                } else {
+                    items.push(SearchItem {
+                        id: format!("dmenu:{idx}"),
+                        provider_id: "dmenu",
+                        badge: "pick",
+                        title: line.clone(),
+                        subtitle: String::new(),
+                        icon: IconSource::Glyph("󰄬".into()),
+                        copy_value: Some(line.clone()),
+                        payload: line.clone(),
+                        score,
+                        preview: PreviewContent::None,
+                        actions: vec![ActionSpec {
+                            id: "pick".into(),
+                            label: "Select".into(),
+                            shortcut: "Enter".into(),
+                            closes_launcher: true,
+                        }],
+                    });
                 }
             }
             if allow_custom && !q.is_empty() && !lines.iter().any(|l| l == q) {

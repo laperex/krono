@@ -1,5 +1,31 @@
+use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+
+pub fn log_msg(msg: &str) {
+    let dir = dirs::state_dir()
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("/tmp"))
+                .join(".local/state")
+        })
+        .join("krono");
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join("krono.log");
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() > 262_144 {
+            let _ = fs::write(&path, "");
+        }
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
+}
 
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     if let Ok(mut child) = Command::new("wl-copy")

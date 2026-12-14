@@ -31,7 +31,7 @@ script_dirs = ["~/.local/bin/scripts", "~/.local/bin"]
 enable_files_in_unified = true
 fd_search_dir = "~"
 fd_max_results_unified = 10
-fd_exclude = [".git", "node_modules", "target", ".cache", ".cargo"]
+fd_exclude = [".git", "node_modules", "target", ".cache", ".cargo", "mnt"]
 
 [firefox]
 enable_fftabs = true
