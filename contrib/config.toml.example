@@ -1,0 +1,42 @@
+[window]
+width = 1000
+max_height = 540
+preview_width = 360
+icon_size = 24
+row_padding_v = 5
+header_padding_v = 8
+anchor_top = false
+top_margin = 90
+
+[theme]
+sync_theme_switch = true
+font_family = "Adwaita Sans"
+mono_font_family = "JetBrainsMono Nerd Font"
+font_size = 15
+entry_font_size = 17
+# Opacity from 0.20 (very glassy) to 1.00 (opaque). Leave commented to follow theme-switch palette.json alpha.
+# alpha_override = 0.72
+# Background / preview surface color overrides (default #000000; comment out to follow theme-switch palette.json)
+bg_color = "#000000"
+surface_color = "#000000"
+# Border disabled by default (set border_width = 1 and optional border_color = "#cba6f7" to enable)
+border_width = 0
+# border_color = "#cba6f7"
+
+[behavior]
+max_results = 45
+close_on_focus_loss = false
+show_preview_pane = true
+script_dirs = ["~/.local/bin/scripts", "~/.local/bin"]
+enable_files_in_unified = true
+fd_search_dir = "~"
+fd_max_results_unified = 8
+fd_exclude = [".git", "node_modules", "target", ".cache", ".cargo"]
+
+[firefox]
+enable_fftabs = true
+enable_places_db = true
+max_history_results = 15
+
+terminal = "foot"
+web_search_url = "https://duckduckgo.com/?q={query}"

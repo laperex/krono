@@ -1,0 +1,26 @@
+# Custom commands/scripts for krono (~/.config/krono/commands.toml)
+# Executables in ~/.local/bin/scripts and ~/.local/bin are also auto-discovered.
+
+[[command]]
+name = "Toggle Refresh Rate"
+description = "Switch display refresh rate (165Hz / 60Hz)"
+exec = "~/.local/bin/scripts/toggle-refresh-rate toggle"
+icon = "video-display"
+keywords = ["hz", "display", "refresh", "60", "165"]
+terminal = false
+
+[[command]]
+name = "Switch Desktop Shell"
+description = "Toggle between DMS and Traditional (Waybar + SwayNC) mode"
+exec = "~/.local/bin/scripts/switch-desktop-shell toggle"
+icon = "preferences-desktop"
+keywords = ["dms", "waybar", "shell"]
+terminal = false
+
+[[command]]
+name = "Watch System Journal"
+description = "Tail user systemd logs in terminal"
+exec = "journalctl --user -f"
+icon = "utilities-terminal"
+keywords = ["logs", "journal", "systemd"]
+terminal = true

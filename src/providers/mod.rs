@@ -1,0 +1,570 @@
+pub mod apps;
+pub mod calc;
+pub mod clipboard;
+pub mod commands;
+pub mod emoji;
+pub mod files;
+pub mod firefox;
+pub mod power;
+pub mod qr;
+pub mod ssh;
+pub mod vscode;
+pub mod windows;
+
+use crate::config::{Config, data_dir};
+use crate::model::{ActionSpec, ExecOutcome, IconSource, LauncherMode, PreviewContent, SearchItem};
+use crate::util::copy_text_to_clipboard;
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config as MatcherConfig, Matcher, Utf32Str};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
+#[derive(Debug, Default)]
+pub struct FrecencyStore {
+    counts: HashMap<String, u32>,
+    path: PathBuf,
+}
+
+impl FrecencyStore {
+    pub fn load() -> Self {
+        let path = data_dir().join("frecency.json");
+        let counts = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<HashMap<String, u32>>(&s).ok())
+            .unwrap_or_default();
+        Self { counts, path }
+    }
+
+    pub fn boost(&self, id: &str) -> i64 {
+        let c = self.counts.get(id).copied().unwrap_or(0) as i64;
+        (c * 18).min(240)
+    }
+
+    pub fn record(&mut self, id: &str) {
+        let entry = self.counts.entry(id.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&self.counts) {
+            let _ = fs::write(&self.path, json);
+        }
+    }
+}
+
+pub struct AppState {
+    pub cfg: RwLock<Config>,
+    pub apps: RwLock<apps::AppIndex>,
+    pub commands: RwLock<commands::CommandIndex>,
+    pub ssh_hosts: RwLock<Vec<ssh::SshHost>>,
+    pub vscode: RwLock<Vec<vscode::VscodeWorkspace>>,
+    pub frecency: RwLock<FrecencyStore>,
+    /// Cached per-open session snapshots for fast keystroke filtering
+    pub cached_windows: RwLock<Vec<windows::WindowEntry>>,
+    pub cached_tabs: RwLock<Vec<firefox::FftabEntry>>,
+    pub cached_clip: RwLock<Vec<clipboard::ClipEntry>>,
+    pub dmenu_lines: RwLock<Vec<String>>,
+}
+
+impl AppState {
+    pub fn new(cfg: Config) -> Arc<Self> {
+        let apps_idx = apps::AppIndex::load();
+        let cmd_idx = commands::CommandIndex::load(&cfg);
+        let ssh_list = ssh::load_ssh_hosts();
+        let code_list = vscode::load_vscode_workspaces();
+        let frecency = FrecencyStore::load();
+
+        Arc::new(Self {
+            cfg: RwLock::new(cfg),
+            apps: RwLock::new(apps_idx),
+            commands: RwLock::new(cmd_idx),
+            ssh_hosts: RwLock::new(ssh_list),
+            vscode: RwLock::new(code_list),
+            frecency: RwLock::new(frecency),
+            cached_windows: RwLock::new(Vec::new()),
+            cached_tabs: RwLock::new(Vec::new()),
+            cached_clip: RwLock::new(Vec::new()),
+            dmenu_lines: RwLock::new(Vec::new()),
+        })
+    }
+
+    /// Refresh live desktop state (open windows, fftabs, cliphist) when launcher opens.
+    pub fn refresh_live_snapshots(&self) {
+        let wins = windows::list_windows();
+        *self.cached_windows.write().unwrap() = wins;
+
+        let enable_ff = self.cfg.read().unwrap().firefox.enable_fftabs;
+        if enable_ff {
+            let tabs = firefox::fetch_fftabs();
+            *self.cached_tabs.write().unwrap() = tabs;
+        }
+
+        let clip = clipboard::load_clipboard_entries(120);
+        *self.cached_clip.write().unwrap() = clip;
+
+        // Also reload commands/scripts cleanly in case user added a script
+        let cfg = self.cfg.read().unwrap().clone();
+        *self.commands.write().unwrap() = commands::CommandIndex::load(&cfg);
+    }
+
+    #[allow(dead_code)]
+    pub fn reload_apps(&self) {
+        *self.apps.write().unwrap() = apps::AppIndex::load();
+    }
+}
+
+pub fn detect_prefix_mode(raw: &str, base_mode: LauncherMode) -> (LauncherMode, &str) {
+    if base_mode != LauncherMode::All {
+        return (base_mode, raw);
+    }
+    let trimmed = raw.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('=') {
+        return (LauncherMode::Calc, rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix(':').or_else(|| trimmed.strip_prefix(';')) {
+        return (LauncherMode::Emoji, rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix('>').or_else(|| trimmed.strip_prefix('$')) {
+        return (LauncherMode::Commands, rest);
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with("~/") {
+        return (LauncherMode::Files, trimmed);
+    }
+
+    let prefixes: &[(&str, LauncherMode)] = &[
+        ("qr ", LauncherMode::Qr),
+        ("cb ", LauncherMode::Clipboard),
+        ("clip ", LauncherMode::Clipboard),
+        ("win ", LauncherMode::Windows),
+        ("w ", LauncherMode::Windows),
+        ("ff ", LauncherMode::Firefox),
+        ("bm ", LauncherMode::Firefox),
+        ("ssh ", LauncherMode::Ssh),
+        ("cmd ", LauncherMode::Commands),
+        ("run ", LauncherMode::Commands),
+        ("code ", LauncherMode::Vscode),
+        ("f ", LauncherMode::Files),
+        ("sys ", LauncherMode::Power),
+        ("app ", LauncherMode::Apps),
+    ];
+
+    for (pfx, mode) in prefixes {
+        if let Some(rest) = trimmed.strip_prefix(pfx) {
+            return (*mode, rest);
+        }
+    }
+
+    (LauncherMode::All, raw)
+}
+
+fn fuzzy_score(matcher: &mut Matcher, pattern: &Pattern, haystack: &str) -> Option<i64> {
+    if pattern.atoms.is_empty() {
+        return Some(100);
+    }
+    let mut buf = Vec::new();
+    let u = Utf32Str::new(haystack, &mut buf);
+    pattern.score(u, matcher).map(|s| s as i64)
+}
+
+fn push_capped(dst: &mut Vec<SearchItem>, mut bucket: Vec<SearchItem>, cap: usize) {
+    bucket.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+    bucket.truncate(cap);
+    dst.extend(bucket);
+}
+
+pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) -> (LauncherMode, String, Vec<SearchItem>) {
+    let (eff_mode, sub_query) = detect_prefix_mode(raw_query, base_mode);
+    let q = sub_query.trim();
+    let cfg = state.cfg.read().unwrap().clone();
+    let frec = state.frecency.read().unwrap();
+    let apps_idx = state.apps.read().unwrap();
+
+    let mut matcher = Matcher::new(MatcherConfig::DEFAULT);
+    let pattern = Pattern::parse(q, CaseMatching::Ignore, Normalization::Smart);
+
+    let mut items: Vec<SearchItem> = Vec::new();
+
+    match eff_mode {
+        LauncherMode::Dmenu => {
+            let lines = state.dmenu_lines.read().unwrap();
+            for (idx, line) in lines.iter().enumerate() {
+                if let Some(s) = fuzzy_score(&mut matcher, &pattern, line) {
+                    items.push(SearchItem {
+                        id: format!("dmenu:{idx}"),
+                        provider_id: "dmenu",
+                        badge: "pick",
+                        title: line.clone(),
+                        subtitle: String::new(),
+                        icon: IconSource::Glyph("󰄬".into()),
+                        copy_value: Some(line.clone()),
+                        payload: line.clone(),
+                        score: s + 100,
+                        preview: PreviewContent::None,
+                        actions: vec![ActionSpec {
+                            id: "pick".into(),
+                            label: "Select".into(),
+                            shortcut: "Enter".into(),
+                            closes_launcher: true,
+                        }],
+                    });
+                }
+            }
+        }
+        LauncherMode::Qr => {
+            items.extend(qr::query_qr(raw_query, true));
+        }
+        LauncherMode::Calc => {
+            items.extend(calc::query_calc(q, true));
+        }
+        LauncherMode::Clipboard => {
+            if q.is_empty() {
+                items.push(clipboard::clear_clipboard_item());
+            }
+            let clip = state.cached_clip.read().unwrap();
+            for (idx, c) in clip.iter().enumerate() {
+                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &c.display) {
+                    let recency_boost = (200 - idx as i64).max(0);
+                    items.push(clipboard::clip_to_item(c, s + recency_boost));
+                }
+            }
+        }
+        LauncherMode::Emoji => {
+            for e in emoji::EMOJIS {
+                let hay = format!("{} {} {}", e.name, e.keywords, e.category);
+                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                    items.push(emoji::emoji_to_item(e, s + frec.boost(&format!("emoji:{}", e.glyph))));
+                }
+            }
+        }
+        LauncherMode::Windows => {
+            let wins = state.cached_windows.read().unwrap();
+            for w in wins.iter() {
+                let hay = format!("{} {} {}", w.title, w.app_id, w.workspace);
+                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                    items.push(windows::window_to_item(w, &apps_idx, s + 300));
+                }
+            }
+        }
+        LauncherMode::Apps => {
+            for a in &apps_idx.apps {
+                let hay = format!("{} {} {} {}", a.name, a.generic_name, a.keywords, a.exec);
+                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                    items.push(apps::app_to_item(a, s + frec.boost(&format!("app:{}", a.id))));
+                }
+            }
+        }
+        LauncherMode::Ssh => {
+            let hosts = state.ssh_hosts.read().unwrap();
+            for h in hosts.iter() {
+                let hay = format!("{} {} {}", h.alias, h.hostname, h.user);
+                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                    items.push(ssh::ssh_to_item(h, s + frec.boost(&format!("ssh:{}", h.alias))));
+                }
+            }
+            if !q.is_empty() && hosts.iter().all(|h| h.alias != q) {
+                let adhoc = ssh::SshHost {
+                    alias: q.to_string(),
+                    hostname: q.to_string(),
+                    user: String::new(),
+                    port: "22".to_string(),
+                    source: "ad-hoc",
+                };
+                items.push(ssh::ssh_to_item(&adhoc, 80));
+            }
+        }
+        LauncherMode::Firefox => {
+            let tabs = state.cached_tabs.read().unwrap();
+            for t in tabs.iter() {
+                let hay = format!("{} {} {}", t.title, t.url, t.profile);
+                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                    items.push(firefox::fftab_to_item(t, s + 400));
+                }
+            }
+            items.extend(firefox::web_search_items(q, &cfg));
+        }
+        LauncherMode::Commands => {
+            let cmd_idx = state.commands.read().unwrap();
+            if !q.is_empty() {
+                items.push(commands::shell_run_item(q, 550));
+            }
+            for c in &cmd_idx.user_commands {
+                let hay = format!("{} {} {}", c.name, c.description, c.keywords);
+                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                    items.push(commands::command_to_item(c, s + 350 + frec.boost(&c.id)));
+                }
+            }
+            if !q.is_empty() {
+                let mut bin_hits = 0usize;
+                for bin in &cmd_idx.path_bins {
+                    if let Some(s) = fuzzy_score(&mut matcher, &pattern, bin) {
+                        items.push(commands::shell_run_item(bin, s + 120));
+                        bin_hits += 1;
+                        if bin_hits >= 15 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        LauncherMode::Files => {
+            // Populated asynchronously by `query_async_extras`
+        }
+        LauncherMode::Vscode => {
+            let ws = state.vscode.read().unwrap();
+            for w in ws.iter() {
+                let hay = format!("{} {}", w.name, w.path);
+                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                    items.push(vscode::vscode_to_item(w, s + 250));
+                }
+            }
+        }
+        LauncherMode::Power => {
+            for p in power::POWER_ACTIONS {
+                let hay = format!("{} {} {}", p.title, p.subtitle, p.keywords);
+                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                    items.push(power::power_to_item(p, s + 200));
+                }
+            }
+        }
+        LauncherMode::All => {
+            // 1. Instant Calculator / Color / Unit result
+            items.extend(calc::query_calc(q, false));
+
+            // 2. Instant QR for URLs
+            items.extend(qr::query_qr(q, false));
+
+            // 3. Open Windows
+            let mut win_bucket = Vec::new();
+            for w in state.cached_windows.read().unwrap().iter() {
+                let hay = format!("{} {} {}", w.title, w.app_id, w.workspace);
+                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                    let boost = if q.is_empty() { 160 } else { 230 };
+                    win_bucket.push(windows::window_to_item(w, &apps_idx, s + boost));
+                }
+            }
+            push_capped(&mut items, win_bucket, if q.is_empty() { 6 } else { 5 });
+
+            // 4. Desktop Applications
+            let mut app_bucket = Vec::new();
+            for a in &apps_idx.apps {
+                let hay = format!("{} {} {}", a.name, a.generic_name, a.keywords);
+                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                    let boost = 180 + frec.boost(&format!("app:{}", a.id));
+                    app_bucket.push(apps::app_to_item(a, s + boost));
+                }
+            }
+            push_capped(&mut items, app_bucket, if q.is_empty() { 14 } else { 10 });
+
+            // 5. User Commands, Scripts & $PATH Executables
+            let mut cmd_bucket = Vec::new();
+            let cmd_idx = state.commands.read().unwrap();
+            for c in &cmd_idx.user_commands {
+                let hay = format!("{} {} {}", c.name, c.description, c.keywords);
+                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                    if !q.is_empty() || frec.boost(&c.id) > 0 {
+                        cmd_bucket.push(commands::command_to_item(c, s + 145 + frec.boost(&c.id)));
+                    }
+                }
+            }
+            if q.chars().count() >= 2 {
+                let mut bin_hits = 0usize;
+                for bin in &cmd_idx.path_bins {
+                    if let Some(s) = fuzzy_score(&mut matcher, &pattern, bin) {
+                        cmd_bucket.push(commands::shell_run_item(bin, s + 85));
+                        bin_hits += 1;
+                        if bin_hits >= 4 {
+                            break;
+                        }
+                    }
+                }
+            }
+            push_capped(&mut items, cmd_bucket, if q.is_empty() { 4 } else { 6 });
+
+            // 6. Firefox Open Tabs (fftabs)
+            let mut tab_bucket = Vec::new();
+            for t in state.cached_tabs.read().unwrap().iter() {
+                let hay = format!("{} {}", t.title, t.url);
+                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                    let boost = if q.is_empty() { 90 } else { 155 };
+                    tab_bucket.push(firefox::fftab_to_item(t, s + boost));
+                }
+            }
+            push_capped(&mut items, tab_bucket, if q.is_empty() { 3 } else { 5 });
+
+            if !q.is_empty() {
+                // 7. Clipboard History (when query >= 2 chars)
+                if q.chars().count() >= 2 {
+                    let mut clip_bucket = Vec::new();
+                    for (idx, c) in state.cached_clip.read().unwrap().iter().enumerate() {
+                        if let Some(s) = fuzzy_score(&mut matcher, &pattern, &c.display) {
+                            let recency = (40 - idx as i64).max(0);
+                            clip_bucket.push(clipboard::clip_to_item(c, s + 100 + recency));
+                        }
+                    }
+                    push_capped(&mut items, clip_bucket, 4);
+                }
+
+                // 8. SSH Hosts
+                let mut ssh_bucket = Vec::new();
+                for h in state.ssh_hosts.read().unwrap().iter() {
+                    let hay = format!("{} {}", h.alias, h.hostname);
+                    if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                        ssh_bucket.push(ssh::ssh_to_item(h, s + 105));
+                    }
+                }
+                push_capped(&mut items, ssh_bucket, 3);
+
+                // 9. VS Code Workspaces
+                let mut code_bucket = Vec::new();
+                for w in state.vscode.read().unwrap().iter() {
+                    let hay = format!("{} {}", w.name, w.path);
+                    if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                        code_bucket.push(vscode::vscode_to_item(w, s + 95));
+                    }
+                }
+                push_capped(&mut items, code_bucket, 3);
+
+                // 10. Emojis & Nerd Glyphs (when query >= 2 chars)
+                if q.chars().count() >= 2 {
+                    let mut emoji_bucket = Vec::new();
+                    for e in emoji::EMOJIS {
+                        let hay = format!("{} {} {}", e.name, e.keywords, e.category);
+                        if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                            emoji_bucket.push(emoji::emoji_to_item(
+                                e,
+                                s + 75 + frec.boost(&format!("emoji:{}", e.glyph)),
+                            ));
+                        }
+                    }
+                    push_capped(&mut items, emoji_bucket, 3);
+                }
+
+                // 11. Power actions
+                if q.chars().count() >= 3 {
+                    let mut pwr_bucket = Vec::new();
+                    for p in power::POWER_ACTIONS {
+                        let hay = format!("{} {}", p.title, p.keywords);
+                        if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
+                            pwr_bucket.push(power::power_to_item(p, s + 90));
+                        }
+                    }
+                    push_capped(&mut items, pwr_bucket, 2);
+                }
+
+                // 12. Web search fallback
+                items.extend(firefox::web_search_items(q, &cfg));
+            }
+        }
+    }
+
+    items.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+    items.truncate(cfg.behavior.max_results);
+
+    (eff_mode, sub_query.to_string(), items)
+}
+
+/// Runs slower I/O providers (fd file search + Firefox places.sqlite) off the UI thread.
+pub fn query_async_extras(cfg: &Config, eff_mode: LauncherMode, sub_query: &str) -> Vec<SearchItem> {
+    let q = sub_query.trim();
+    let mut extras = Vec::new();
+
+    match eff_mode {
+        LauncherMode::Files => {
+            extras.extend(files::query_files(sub_query, true, cfg));
+        }
+        LauncherMode::Firefox => {
+            if cfg.firefox.enable_places_db && q.chars().count() >= 2 {
+                for p in firefox::query_places_db(q, cfg.firefox.max_history_results) {
+                    extras.push(firefox::place_to_item(&p, 220 + p.visit_count.min(80)));
+                }
+            }
+        }
+        LauncherMode::All => {
+            if cfg.behavior.enable_files_in_unified && q.chars().count() >= 2 {
+                extras.extend(files::query_files(q, false, cfg));
+            }
+            if cfg.firefox.enable_places_db && q.chars().count() >= 2 {
+                for p in firefox::query_places_db(q, 5) {
+                    extras.push(firefox::place_to_item(&p, 95 + p.visit_count.min(40)));
+                }
+            }
+        }
+        _ => {}
+    }
+    extras
+}
+
+pub fn execute_item(state: &AppState, item: &SearchItem, action: &str) -> Result<ExecOutcome, String> {
+    let cfg = state.cfg.read().unwrap().clone();
+
+    if action == "qr" {
+        if let Some(ref val) = item.copy_value {
+            return Ok(ExecOutcome::SwitchMode(LauncherMode::Qr, val.clone()));
+        }
+    }
+
+    let outcome = match item.provider_id {
+        "apps" => apps::execute_app(&item.payload, action, &cfg.terminal)?,
+        "windows" => windows::execute_window(&item.payload, action)?,
+        "qr" => qr::execute_qr(&item.payload, action)?,
+        "clipboard" => clipboard::execute_clipboard(&item.payload, action)?,
+        "calc" => calc::execute_calc(&item.payload, action)?,
+        "firefox" => firefox::execute_firefox(&item.payload, action)?,
+        "emoji" => emoji::execute_emoji(&item.payload)?,
+        "ssh" => ssh::execute_ssh(&item.payload, action, &cfg.terminal)?,
+        "commands" => commands::execute_command(&item.payload, action, &cfg.terminal)?,
+        "files" => files::execute_file(&item.payload, action, &cfg.terminal)?,
+        "vscode" => vscode::execute_vscode(&item.payload, action)?,
+        "power" => power::execute_power(&item.payload)?,
+        "dmenu" => ExecOutcome::DmenuPrint(item.payload.clone()),
+        _ => ExecOutcome::Close,
+    };
+
+    if matches!(
+        outcome,
+        ExecOutcome::Close | ExecOutcome::CopyText(_) | ExecOutcome::CopyQr(_)
+    ) {
+        state.frecency.write().unwrap().record(&item.id);
+    }
+
+    if let ExecOutcome::CopyText(ref txt) = outcome {
+        copy_text_to_clipboard(txt)?;
+        return Ok(ExecOutcome::Close);
+    }
+    if let ExecOutcome::CopyQr(ref txt) = outcome {
+        let png = qr::render_qr_png(txt, 420)?;
+        crate::util::copy_png_to_clipboard(&png)?;
+        return Ok(ExecOutcome::ShowNotice("Copied QR PNG to clipboard".into()));
+    }
+
+    Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_routing_works() {
+        assert_eq!(detect_prefix_mode("=2+2", LauncherMode::All), (LauncherMode::Calc, "2+2"));
+        assert_eq!(detect_prefix_mode(":rocket", LauncherMode::All), (LauncherMode::Emoji, "rocket"));
+        assert_eq!(detect_prefix_mode(">ls -la", LauncherMode::All), (LauncherMode::Commands, "ls -la"));
+        assert_eq!(detect_prefix_mode("qr hello", LauncherMode::All), (LauncherMode::Qr, "hello"));
+        assert_eq!(detect_prefix_mode("ssh prod", LauncherMode::All), (LauncherMode::Ssh, "prod"));
+        assert_eq!(detect_prefix_mode("ff wiki", LauncherMode::All), (LauncherMode::Firefox, "wiki"));
+    }
+
+    #[test]
+    fn unified_search_hits_multiple_categories() {
+        let state = AppState::new(Config::default());
+        let (mode, _sub, items) = query_fast(&state, LauncherMode::All, "fire");
+        assert_eq!(mode, LauncherMode::All);
+        let providers: std::collections::HashSet<&str> =
+            items.iter().map(|i| i.provider_id).collect();
+        // Should include at least emoji (🔥) and web fallback, plus apps/commands if present
+        assert!(providers.contains("emoji"));
+        assert!(providers.contains("firefox"));
+    }
+}
