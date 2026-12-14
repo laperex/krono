@@ -900,6 +900,20 @@ fn setup_signals(ui: &Rc<KronoUi>) {
             }
         }
 
+        if alt && (key == gdk::Key::o || key == gdk::Key::O) {
+            let sel = u.selection.selected() as usize;
+            let has_folder = u
+                .items
+                .borrow()
+                .get(sel)
+                .map(|it| it.actions.iter().any(|a| a.id == "folder"))
+                .unwrap_or(false);
+            if has_folder {
+                u.execute_selected(Some("folder"));
+                return glib::Propagation::Stop;
+            }
+        }
+
         if alt && (key == gdk::Key::d || key == gdk::Key::D || key == gdk::Key::Delete) {
             let sel = u.selection.selected() as usize;
             let prov = u

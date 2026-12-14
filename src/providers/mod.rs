@@ -559,7 +559,15 @@ pub fn execute_item(state: &AppState, item: &SearchItem, action: &str) -> Result
         "files" => files::execute_file(&item.payload, action, &cfg.terminal)?,
         "vscode" => vscode::execute_vscode(&item.payload, action)?,
         "power" => power::execute_power(&item.payload)?,
-        "dmenu" => ExecOutcome::DmenuPrint(item.payload.clone()),
+        "dmenu" => {
+            if matches!(action, "folder" | "terminal" | "copy")
+                && (item.payload.starts_with('/') || item.payload.starts_with("~/"))
+            {
+                files::execute_file(&item.payload, action, &cfg.terminal)?
+            } else {
+                ExecOutcome::DmenuPrint(item.payload.clone())
+            }
+        }
         _ => ExecOutcome::Close,
     };
 

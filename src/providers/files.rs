@@ -4,7 +4,7 @@ use crate::util::{open_url, spawn_in_terminal};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 pub fn query_files(raw: &str, explicit_mode: bool, cfg: &Config) -> Vec<SearchItem> {
     let trimmed = raw.trim();
@@ -151,6 +151,12 @@ pub fn path_to_item(path_str: &str, score: i64) -> SearchItem {
                 closes_launcher: true,
             },
             ActionSpec {
+                id: "folder".into(),
+                label: "Open Folder".into(),
+                shortcut: "Alt+O".into(),
+                closes_launcher: true,
+            },
+            ActionSpec {
                 id: "copy".into(),
                 label: "Copy Path".into(),
                 shortcut: "Ctrl+C".into(),
@@ -162,12 +168,9 @@ pub fn path_to_item(path_str: &str, score: i64) -> SearchItem {
 
 /// Resolves rich preview content lazily for only the single currently selected file.
 pub fn resolve_file_preview(path_str: &str) -> PreviewContent {
-    let p = PathBuf::from(path_str);
+    let p = expand_tilde(path_str);
+    let resolved_str = p.to_string_lossy().to_string();
     let is_dir = p.is_dir();
-    let name = p
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| path_str.to_string());
 
     let ext = p
         .extension()
@@ -181,82 +184,36 @@ pub fn resolve_file_preview(path_str: &str) -> PreviewContent {
         "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "flv" | "wmv" | "ts"
     );
 
-    let size_str = fs::metadata(&p)
-        .map(|m| {
-            if is_dir {
-                "Directory".to_string()
-            } else if m.len() < 1024 {
-                format!("{} B", m.len())
-            } else if m.len() < 1024 * 1024 {
-                format!("{:.1} KiB", m.len() as f64 / 1024.0)
-            } else if m.len() < 1024 * 1024 * 1024 {
-                format!("{:.1} MiB", m.len() as f64 / (1024.0 * 1024.0))
-            } else {
-                format!("{:.2} GiB", m.len() as f64 / (1024.0 * 1024.0 * 1024.0))
-            }
-        })
-        .unwrap_or_else(|_| String::new());
-
-    let meta = vec![
-        (
-            "Type".into(),
-            if is_dir {
-                "Folder".into()
-            } else if is_pdf {
-                "PDF Document".into()
-            } else if is_video {
-                format!("{} Video", ext.to_ascii_uppercase())
-            } else if ext.is_empty() {
-                "File".into()
-            } else {
-                format!("{} File", ext.to_ascii_uppercase())
-            },
-        ),
-        ("Size".into(), size_str),
-        ("Path".into(), path_str.to_string()),
-    ];
-
     if is_img {
-        PreviewContent::Image {
-            path: path_str.to_string(),
-            heading: name,
-            meta,
-        }
+        PreviewContent::Image { path: resolved_str }
     } else if is_pdf {
         PreviewContent::FileMedia {
-            path: path_str.to_string(),
+            path: resolved_str,
             kind: MediaKind::Pdf,
-            heading: name,
-            meta,
         }
     } else if is_video {
         PreviewContent::FileMedia {
-            path: path_str.to_string(),
+            path: resolved_str,
             kind: MediaKind::Video,
-            heading: name,
-            meta,
         }
     } else if !is_dir {
         if let Some(snippet) = read_text_preview(&p) {
             PreviewContent::Text {
-                heading: name,
+                heading: String::new(),
                 body: snippet,
-                meta,
+                meta: Vec::new(),
             }
         } else {
-            PreviewContent::Text {
-                heading: name,
-                body: path_str.to_string(),
-                meta,
-            }
+            PreviewContent::None
+        }
+    } else if let Some(dir_body) = list_dir_preview(&p) {
+        PreviewContent::Text {
+            heading: String::new(),
+            body: dir_body,
+            meta: Vec::new(),
         }
     } else {
-        let dir_body = list_dir_preview(&p);
-        PreviewContent::Text {
-            heading: name,
-            body: dir_body,
-            meta,
-        }
+        PreviewContent::None
     }
 }
 
@@ -268,7 +225,7 @@ fn read_text_preview(p: &Path) -> Option<String> {
         return None;
     }
     let text = std::str::from_utf8(&buf[..n]).ok()?;
-    let lines: Vec<&str> = text.lines().take(20).collect();
+    let lines: Vec<&str> = text.lines().take(24).collect();
     if lines.is_empty() {
         None
     } else {
@@ -276,13 +233,11 @@ fn read_text_preview(p: &Path) -> Option<String> {
     }
 }
 
-fn list_dir_preview(p: &Path) -> String {
-    let Ok(entries) = fs::read_dir(p) else {
-        return p.to_string_lossy().to_string();
-    };
+fn list_dir_preview(p: &Path) -> Option<String> {
+    let entries = fs::read_dir(p).ok()?;
     let mut names: Vec<String> = entries
         .flatten()
-        .take(18)
+        .take(22)
         .map(|e| {
             let mut n = e.file_name().to_string_lossy().to_string();
             if e.path().is_dir() {
@@ -293,18 +248,48 @@ fn list_dir_preview(p: &Path) -> String {
         .collect();
     names.sort();
     if names.is_empty() {
-        "(empty directory)".to_string()
+        None
     } else {
-        names.join("\n")
+        Some(names.join("\n"))
     }
 }
 
 pub fn execute_file(payload: &str, action: &str, terminal: &str) -> Result<ExecOutcome, String> {
+    let p = expand_tilde(payload);
+    let resolved = p.to_string_lossy().to_string();
     if action == "copy" {
-        return Ok(ExecOutcome::CopyText(payload.to_string()));
+        return Ok(ExecOutcome::CopyText(resolved));
+    }
+    if action == "folder" {
+        let dir = if p.is_dir() {
+            p.clone()
+        } else {
+            p.parent().map(PathBuf::from).unwrap_or_else(|| p.clone())
+        };
+        let spawned = if p.is_dir() {
+            Command::new("dolphin")
+                .arg(&dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .is_ok()
+        } else {
+            Command::new("dolphin")
+                .args(["--select"])
+                .arg(&p)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .is_ok()
+        };
+        if !spawned {
+            open_url(&dir.to_string_lossy())?;
+        }
+        return Ok(ExecOutcome::Close);
     }
     if action == "terminal" {
-        let p = PathBuf::from(payload);
         let dir = if p.is_dir() {
             p
         } else {
@@ -314,6 +299,32 @@ pub fn execute_file(payload: &str, action: &str, terminal: &str) -> Result<ExecO
         spawn_in_terminal(terminal, &cmd, false)?;
         return Ok(ExecOutcome::Close);
     }
-    open_url(payload)?;
+    open_url(&resolved)?;
     Ok(ExecOutcome::Close)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_actions_include_open_folder_and_binary_hides_preview() {
+        let item = path_to_item("/bin/ls", 100);
+        assert!(item.actions.iter().any(|a| a.id == "folder"));
+
+        // Non-text binary ELF file has no preview
+        let prev = resolve_file_preview("/bin/ls");
+        assert!(matches!(prev, PreviewContent::None));
+
+        // Plain text file has heading-free, meta-free preview
+        let txt_prev = resolve_file_preview("/etc/hosts");
+        match txt_prev {
+            PreviewContent::Text { heading, body, meta } => {
+                assert!(heading.is_empty());
+                assert!(!body.is_empty());
+                assert!(meta.is_empty());
+            }
+            _ => panic!("expected text preview for /etc/hosts"),
+        }
+    }
 }

@@ -298,7 +298,7 @@ listview.krono-list > row:selected {{
 .krono-preview {{
     background-color: {bg_preview};
     border-left: 1px solid {hairline};
-    padding: 16px;
+    padding: 10px;
 }}
 
 .krono-preview-title {{

@@ -10,7 +10,6 @@ pub struct ClipEntry {
     pub id: String,
     pub raw_line: String,
     pub display: String,
-    pub image_ext: Option<String>,
     pub thumb_path: Option<String>,
 }
 
@@ -62,7 +61,6 @@ pub fn load_clipboard_entries(limit: usize) -> Vec<ClipEntry> {
             id: id.to_string(),
             raw_line: line.to_string(),
             display,
-            image_ext,
             thumb_path,
         });
     }
@@ -86,28 +84,14 @@ pub fn clip_to_item(entry: &ClipEntry, score: i64) -> SearchItem {
     let (icon, preview) = if let Some(ref path) = entry.thumb_path {
         (
             IconSource::FilePath(path.clone()),
-            PreviewContent::Image {
-                path: path.clone(),
-                heading: "Clipboard Image".into(),
-                meta: vec![
-                    ("Entry ID".into(), entry.id.clone()),
-                    (
-                        "Format".into(),
-                        entry.image_ext.clone().unwrap_or_else(|| "image".into()),
-                    ),
-                ],
-            },
+            PreviewContent::Image { path: path.clone() },
         )
     } else {
         (
             IconSource::Glyph("󰅌".into()),
-            PreviewContent::Text {
-                heading: "Clipboard Entry".into(),
-                body: entry.display.clone(),
-                meta: vec![
-                    ("Entry ID".into(), entry.id.clone()),
-                    ("Length".into(), format!("{} chars", entry.display.len())),
-                ],
+            PreviewContent::ClipboardText {
+                id: entry.id.clone(),
+                fallback_text: entry.display.clone(),
             },
         )
     };
@@ -239,4 +223,37 @@ pub fn execute_clipboard(payload: &str, action: &str) -> Result<ExecOutcome, Str
         copy_text_to_clipboard(rest)?;
     }
     Ok(ExecOutcome::Close)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_item_uses_clipboard_text_and_clean_image_previews() {
+        let text_entry = ClipEntry {
+            id: "42".into(),
+            raw_line: "42\thttps://archlinux.org".into(),
+            display: "https://archlinux.org".into(),
+            thumb_path: None,
+        };
+        let it = clip_to_item(&text_entry, 100);
+        assert!(matches!(
+            it.preview,
+            PreviewContent::ClipboardText { ref id, ref fallback_text }
+                if id == "42" && fallback_text == "https://archlinux.org"
+        ));
+
+        let img_entry = ClipEntry {
+            id: "43".into(),
+            raw_line: "43\t[[ binary data 10 KiB png 100x100 ]]".into(),
+            display: "[[ binary data 10 KiB png 100x100 ]]".into(),
+            thumb_path: Some("/tmp/43.png".into()),
+        };
+        let img_it = clip_to_item(&img_entry, 100);
+        assert!(matches!(
+            img_it.preview,
+            PreviewContent::Image { ref path } if path == "/tmp/43.png"
+        ));
+    }
 }

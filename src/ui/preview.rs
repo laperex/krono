@@ -2,14 +2,110 @@ use crate::model::{MediaKind, PreviewContent};
 use crate::providers::files::resolve_file_preview;
 use crate::providers::qr::render_qr_texture;
 use crate::util::log_msg;
+use gtk4::gdk::subclass::prelude::*;
 use gtk4::prelude::*;
-use gtk4::{Align, Box as GtkBox, ContentFit, DrawingArea, Label, Orientation, Picture};
+use gtk4::{
+    Align, Box as GtkBox, ContentFit, DrawingArea, Label, Orientation, Picture, PolicyType,
+    ScrolledWindow, gdk, gio, glib, graphene, gsk,
+};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+mod imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct TrilinearPaintable {
+        pub texture: OnceCell<gdk::Texture>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for TrilinearPaintable {
+        const NAME: &'static str = "KronoTrilinearPaintable";
+        type Type = super::TrilinearPaintable;
+        type Interfaces = (gdk::Paintable,);
+    }
+
+    impl ObjectImpl for TrilinearPaintable {}
+
+    impl PaintableImpl for TrilinearPaintable {
+        fn flags(&self) -> gdk::PaintableFlags {
+            gdk::PaintableFlags::STATIC_CONTENTS | gdk::PaintableFlags::STATIC_SIZE
+        }
+
+        fn intrinsic_width(&self) -> i32 {
+            self.texture.get().map(|t| t.width()).unwrap_or(0)
+        }
+
+        fn intrinsic_height(&self) -> i32 {
+            self.texture.get().map(|t| t.height()).unwrap_or(0)
+        }
+
+        fn intrinsic_aspect_ratio(&self) -> f64 {
+            self.texture
+                .get()
+                .map(|t| t.width() as f64 / t.height().max(1) as f64)
+                .unwrap_or(0.0)
+        }
+
+        fn snapshot(&self, snapshot: &gdk::Snapshot, width: f64, height: f64) {
+            if width <= 0.0 || height <= 0.0 {
+                return;
+            }
+            if let (Some(tex), Some(gtk_snap)) =
+                (self.texture.get(), snapshot.downcast_ref::<gtk4::Snapshot>())
+            {
+                let bounds = graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
+                gtk_snap.append_scaled_texture(tex, gsk::ScalingFilter::Trilinear, &bounds);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct TrilinearPaintable(ObjectSubclass<imp::TrilinearPaintable>)
+        @implements gdk::Paintable;
+}
+
+impl TrilinearPaintable {
+    pub fn new(tex: gdk::Texture) -> Self {
+        let obj: Self = glib::Object::new();
+        let _ = obj.imp().texture.set(tex);
+        obj
+    }
+}
+
+fn load_crisp_texture(path: &Path) -> Option<gdk::Texture> {
+    let is_svg = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("svg"))
+        .unwrap_or(false);
+    if is_svg {
+        if let Ok(pb) = gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 1024, 1024, true) {
+            return Some(gdk::Texture::for_pixbuf(&pb));
+        }
+    }
+    let f = gio::File::for_path(path);
+    gdk::Texture::from_file(&f).ok()
+}
+
+fn make_crisp_picture(tex: &gdk::Texture) -> Picture {
+    let paintable = TrilinearPaintable::new(tex.clone());
+    let pic = Picture::for_paintable(&paintable);
+    pic.set_can_shrink(true);
+    pic.set_content_fit(ContentFit::Contain);
+    pic.set_hexpand(true);
+    pic.set_vexpand(true);
+    pic.set_halign(Align::Fill);
+    pic.set_valign(Align::Fill);
+    pic
+}
 
 static FAILED_THUMBS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
@@ -86,115 +182,59 @@ pub fn update_preview(
                 ],
             );
         }
-        PreviewContent::Image {
-            path,
-            heading,
-            meta,
-        } => {
-            container.set_visible(true);
-            let title = Label::new(Some(heading));
-            title.add_css_class("krono-preview-title");
-            title.set_xalign(0.0);
-            title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            container.append(&title);
-
+        PreviewContent::Image { path } => {
             let tex = if let Some(cached) = tex_cache.get(path) {
                 Some(cached.clone())
+            } else if let Some(t) = load_crisp_texture(Path::new(path)) {
+                tex_cache.insert(path.clone(), t.clone());
+                Some(t)
             } else {
-                let f = gtk4::gio::File::for_path(path);
-                if let Ok(t) = gtk4::gdk::Texture::from_file(&f) {
-                    tex_cache.insert(path.clone(), t.clone());
-                    Some(t)
-                } else {
-                    None
-                }
+                None
             };
 
             if let Some(t) = tex {
-                let pic = Picture::for_paintable(&t);
-                pic.set_size_request(370, 260);
-                pic.set_content_fit(ContentFit::Contain);
-                pic.set_margin_top(6);
-                pic.set_margin_bottom(8);
-                container.append(&pic);
+                container.set_visible(true);
+                container.append(&make_crisp_picture(&t));
+            } else {
+                container.set_visible(false);
             }
-            append_meta(container, meta);
         }
         PreviewContent::LazyFile(_) => {
             container.set_visible(false);
             return;
         }
-        PreviewContent::FileMedia {
-            path,
-            kind,
-            heading,
-            meta,
-        } => {
-            container.set_visible(true);
-            let title = Label::new(Some(heading));
-            title.add_css_class("krono-preview-title");
-            title.set_xalign(0.0);
-            title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            container.append(&title);
-
+        PreviewContent::FileMedia { path, kind } => {
             if let Some(thumb_path) = find_existing_freedesktop_thumb(path) {
                 log_msg(&format!("thumb cache hit: {path} -> {}", thumb_path.display()));
                 let key = thumb_path.to_string_lossy().to_string();
                 let tex = if let Some(cached) = tex_cache.get(&key) {
                     Some(cached.clone())
+                } else if let Some(t) = load_crisp_texture(&thumb_path) {
+                    tex_cache.insert(key, t.clone());
+                    Some(t)
                 } else {
-                    let f = gtk4::gio::File::for_path(&thumb_path);
-                    if let Ok(t) = gtk4::gdk::Texture::from_file(&f) {
-                        tex_cache.insert(key, t.clone());
-                        Some(t)
-                    } else {
-                        log_msg(&format!("thumb texture load failed: {}", thumb_path.display()));
-                        None
-                    }
+                    log_msg(&format!("thumb texture load failed: {}", thumb_path.display()));
+                    None
                 };
                 if let Some(t) = tex {
-                    let pic = Picture::for_paintable(&t);
-                    pic.set_size_request(360, 270);
-                    pic.set_content_fit(ContentFit::Contain);
-                    pic.set_margin_top(6);
-                    pic.set_margin_bottom(8);
-                    container.append(&pic);
+                    container.set_visible(true);
+                    container.append(&make_crisp_picture(&t));
                 } else {
-                    let status = Label::new(Some("Invalid thumbnail"));
-                    status.add_css_class("krono-row-sub");
-                    status.set_xalign(0.0);
-                    status.set_margin_top(10);
-                    status.set_margin_bottom(10);
-                    container.append(&status);
+                    container.set_visible(false);
                 }
-            } else if path.contains("/mnt/") {
-                let status = Label::new(Some("Remote/FUSE mount — thumbnail skipped"));
-                status.add_css_class("krono-row-sub");
-                status.set_xalign(0.0);
-                status.set_margin_top(10);
-                status.set_margin_bottom(10);
-                container.append(&status);
-            } else if failed_set()
-                .lock()
-                .map(|s| s.contains(path))
-                .unwrap_or(false)
+            } else if path.contains("/mnt/")
+                || failed_set()
+                    .lock()
+                    .map(|s| s.contains(path))
+                    .unwrap_or(false)
             {
-                let status = Label::new(Some("No thumbnail available"));
-                status.add_css_class("krono-row-sub");
-                status.set_xalign(0.0);
-                status.set_margin_top(10);
-                status.set_margin_bottom(10);
-                container.append(&status);
+                container.set_visible(false);
             } else {
-                let status = Label::new(Some("Loading thumbnail…"));
-                status.add_css_class("krono-row-sub");
-                status.set_xalign(0.0);
-                status.set_margin_top(10);
-                status.set_margin_bottom(10);
-                container.append(&status);
+                // Only show preview pane once the preview file actually exists.
+                container.set_visible(false);
 
                 let src_path = path.clone();
-                let out_path = large_freedesktop_thumb_path(path);
+                let out_path = xx_large_freedesktop_thumb_path(path);
                 let media_kind = *kind;
                 let seq_ref = thumb_seq.clone();
                 let pend_ref = thumb_pending.clone();
@@ -218,7 +258,56 @@ pub fn update_preview(
                     }
                 });
             }
-            append_meta(container, meta);
+        }
+        PreviewContent::ClipboardText { id, fallback_text } => {
+            let decoded = if !id.is_empty() {
+                Command::new("cliphist")
+                    .args(["decode", id])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .map(|s| s.trim_end_matches('\n').to_string())
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let full_text = decoded.unwrap_or_else(|| fallback_text.clone());
+            if full_text.trim().is_empty() {
+                container.set_visible(false);
+                return;
+            }
+            container.set_visible(true);
+
+            if let Ok(mem_tex) = render_qr_texture(full_text.trim(), 440) {
+                let frame = GtkBox::new(Orientation::Vertical, 0);
+                frame.add_css_class("krono-qr-frame");
+                frame.set_halign(Align::Center);
+
+                let pic = Picture::for_paintable(&mem_tex);
+                pic.set_size_request(210, 210);
+                pic.set_content_fit(ContentFit::Contain);
+                pic.set_can_shrink(false);
+                frame.append(&pic);
+                container.append(&frame);
+            }
+
+            let scroll = ScrolledWindow::new();
+            scroll.add_css_class("krono-scroll");
+            scroll.set_policy(PolicyType::Never, PolicyType::External);
+            scroll.set_vexpand(true);
+            scroll.set_hexpand(true);
+
+            let body_lbl = Label::new(Some(&full_text));
+            body_lbl.add_css_class("krono-preview-body");
+            body_lbl.set_xalign(0.0);
+            body_lbl.set_yalign(0.0);
+            body_lbl.set_wrap(true);
+            body_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+            body_lbl.set_selectable(true);
+            body_lbl.set_max_width_chars(38);
+            scroll.set_child(Some(&body_lbl));
+            container.append(&scroll);
         }
         PreviewContent::Color { hex, rgb, hsl } => {
             container.set_visible(true);
@@ -283,22 +372,31 @@ pub fn update_preview(
             meta,
         } => {
             container.set_visible(true);
-            let title = Label::new(Some(heading));
-            title.add_css_class("krono-preview-title");
-            title.set_xalign(0.0);
-            title.set_wrap(true);
-            title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            container.append(&title);
+            if !heading.trim().is_empty() {
+                let title = Label::new(Some(heading));
+                title.add_css_class("krono-preview-title");
+                title.set_xalign(0.0);
+                title.set_wrap(true);
+                title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                container.append(&title);
+            }
+
+            let scroll = ScrolledWindow::new();
+            scroll.add_css_class("krono-scroll");
+            scroll.set_policy(PolicyType::Never, PolicyType::External);
+            scroll.set_vexpand(true);
+            scroll.set_hexpand(true);
 
             let body_lbl = Label::new(Some(body));
             body_lbl.add_css_class("krono-preview-body");
             body_lbl.set_xalign(0.0);
+            body_lbl.set_yalign(0.0);
             body_lbl.set_wrap(true);
             body_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
             body_lbl.set_selectable(true);
             body_lbl.set_max_width_chars(38);
-            body_lbl.set_margin_bottom(10);
-            container.append(&body_lbl);
+            scroll.set_child(Some(&body_lbl));
+            container.append(&scroll);
 
             append_meta(container, meta);
         }
@@ -360,7 +458,13 @@ fn freedesktop_thumb_hash(path: &str) -> String {
 fn find_existing_freedesktop_thumb(path: &str) -> Option<PathBuf> {
     let hash = freedesktop_thumb_hash(path);
     let root = freedesktop_cache_root();
-    for size in ["xx-large", "x-large", "large", "normal"] {
+    // Require high-res xx-large/x-large (512-1024px) for local media so 128/256px thumbs are upgraded.
+    let sizes: &[&str] = if path.contains("/mnt/") {
+        &["xx-large", "x-large", "large", "normal"]
+    } else {
+        &["xx-large", "x-large"]
+    };
+    for size in sizes {
         let p = root.join(size).join(format!("{hash}.png"));
         if p.is_file() {
             return Some(p);
@@ -369,9 +473,9 @@ fn find_existing_freedesktop_thumb(path: &str) -> Option<PathBuf> {
     None
 }
 
-fn large_freedesktop_thumb_path(path: &str) -> PathBuf {
+fn xx_large_freedesktop_thumb_path(path: &str) -> PathBuf {
     let hash = freedesktop_thumb_hash(path);
-    let dir = freedesktop_cache_root().join("large");
+    let dir = freedesktop_cache_root().join("xx-large");
     let _ = fs::create_dir_all(&dir);
     dir.join(format!("{hash}.png"))
 }
@@ -435,7 +539,7 @@ fn generate_media_thumb(
             let prefix_path = parent.join(format!(".krono_tmp_{stem}"));
             let generated = parent.join(format!(".krono_tmp_{stem}.png"));
             let mut cmd = Command::new("pdftoppm");
-            cmd.args(["-png", "-f", "1", "-l", "1", "-scale-to", "256", "-singlefile"])
+            cmd.args(["-png", "-f", "1", "-l", "1", "-scale-to", "1024", "-singlefile"])
                 .arg(&abs_src)
                 .arg(&prefix_path);
             if run_cancellable_cmd(cmd, seq, seq_ref, timeout) && generated.is_file() {
@@ -452,14 +556,14 @@ fn generate_media_thumb(
                 .arg(&abs_src)
                 .arg("-o")
                 .arg(&tmp_png)
-                .args(["-s", "256", "-q", "8"]);
+                .args(["-s", "1024", "-q", "9"]);
             if run_cancellable_cmd(c1, seq, seq_ref, timeout) && tmp_png.is_file() {
                 fs::rename(&tmp_png, out_png).is_ok()
             } else if seq_ref.load(Ordering::SeqCst) == seq {
                 let mut c2 = Command::new("ffmpeg");
                 c2.args(["-y", "-loglevel", "error", "-ss", "00:00:03", "-i"])
                     .arg(&abs_src)
-                    .args(["-frames:v", "1", "-vf", "scale=256:-1"])
+                    .args(["-frames:v", "1", "-vf", "scale=1024:-1"])
                     .arg(&tmp_png);
                 if run_cancellable_cmd(c2, seq, seq_ref, timeout) && tmp_png.is_file() {
                     fs::rename(&tmp_png, out_png).is_ok()

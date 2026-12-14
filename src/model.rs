@@ -111,6 +111,10 @@ pub enum PreviewContent {
         payload: String,
         subtitle: String,
     },
+    ClipboardText {
+        id: String,
+        fallback_text: String,
+    },
     Text {
         heading: String,
         body: String,
@@ -118,14 +122,10 @@ pub enum PreviewContent {
     },
     Image {
         path: String,
-        heading: String,
-        meta: Vec<(String, String)>,
     },
     FileMedia {
         path: String,
         kind: MediaKind,
-        heading: String,
-        meta: Vec<(String, String)>,
     },
     LazyFile(String),
     Color {
