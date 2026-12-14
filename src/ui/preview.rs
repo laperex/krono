@@ -1,14 +1,23 @@
-use crate::model::PreviewContent;
+use crate::model::{MediaKind, PreviewContent};
+use crate::providers::firefox::sha1_hex;
 use crate::providers::qr::render_qr_texture;
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, ContentFit, DrawingArea, Label, Orientation, Picture};
 use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub fn update_preview(
     container: &GtkBox,
     preview: &PreviewContent,
     tex_cache: &mut HashMap<String, gtk4::gdk::Texture>,
+    thumb_seq: &Arc<AtomicU64>,
+    thumb_pending: &Arc<Mutex<Option<u64>>>,
 ) {
+    let seq = thumb_seq.fetch_add(1, Ordering::SeqCst) + 1;
     while let Some(child) = container.first_child() {
         container.remove(&child);
     }
@@ -92,6 +101,73 @@ pub fn update_preview(
                 pic.set_margin_top(6);
                 pic.set_margin_bottom(8);
                 container.append(&pic);
+            }
+            append_meta(container, meta);
+        }
+        PreviewContent::FileMedia {
+            path,
+            kind,
+            heading,
+            meta,
+        } => {
+            container.set_visible(true);
+            let title = Label::new(Some(heading));
+            title.add_css_class("krono-preview-title");
+            title.set_xalign(0.0);
+            title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            container.append(&title);
+
+            let thumb_path = thumb_file_for(path, *kind);
+            if thumb_path.is_file() {
+                let key = thumb_path.to_string_lossy().to_string();
+                let tex = if let Some(cached) = tex_cache.get(&key) {
+                    Some(cached.clone())
+                } else {
+                    let f = gtk4::gio::File::for_path(&thumb_path);
+                    if let Ok(t) = gtk4::gdk::Texture::from_file(&f) {
+                        tex_cache.insert(key, t.clone());
+                        Some(t)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(t) = tex {
+                    let pic = Picture::for_paintable(&t);
+                    pic.set_size_request(360, 270);
+                    pic.set_content_fit(ContentFit::Contain);
+                    pic.set_margin_top(6);
+                    pic.set_margin_bottom(8);
+                    container.append(&pic);
+                }
+            } else {
+                let status = Label::new(Some(match kind {
+                    MediaKind::Pdf => "Rendering PDF preview…",
+                    MediaKind::Video => "Generating video frame…",
+                }));
+                status.add_css_class("krono-row-sub");
+                status.set_xalign(0.0);
+                status.set_margin_top(12);
+                status.set_margin_bottom(12);
+                container.append(&status);
+
+                let src_path = path.clone();
+                let out_path = thumb_path.clone();
+                let media_kind = *kind;
+                let seq_ref = thumb_seq.clone();
+                let pend_ref = thumb_pending.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(45));
+                    if seq_ref.load(Ordering::SeqCst) != seq {
+                        return;
+                    }
+                    if generate_media_thumb(&src_path, &out_path, media_kind)
+                        && seq_ref.load(Ordering::SeqCst) == seq
+                    {
+                        if let Ok(mut slot) = pend_ref.lock() {
+                            *slot = Some(seq);
+                        }
+                    }
+                });
             }
             append_meta(container, meta);
         }
@@ -205,4 +281,69 @@ fn append_meta(container: &GtkBox, meta: &[(String, String)]) {
         box_meta.append(&row);
     }
     container.append(&box_meta);
+}
+
+fn thumb_file_for(path: &str, kind: MediaKind) -> PathBuf {
+    let dir = dirs::runtime_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("krono-file-thumbs");
+    let _ = fs::create_dir_all(&dir);
+    let mtime = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let tag = match kind {
+        MediaKind::Pdf => "pdf",
+        MediaKind::Video => "vid",
+    };
+    let key = sha1_hex(format!("{tag}:{path}:{mtime}").as_bytes());
+    dir.join(format!("{key}.png"))
+}
+
+fn generate_media_thumb(src: &str, out_png: &Path, kind: MediaKind) -> bool {
+    if out_png.is_file() {
+        return true;
+    }
+    let tmp_png = out_png.with_extension("part.png");
+    let ok = match kind {
+        MediaKind::Pdf => {
+            let prefix = tmp_png.with_extension("");
+            let status = Command::new("pdftoppm")
+                .args(["-png", "-f", "1", "-l", "1", "-scale-to", "520", "-singlefile"])
+                .arg(src)
+                .arg(&prefix)
+                .status();
+            let generated = prefix.with_extension("png");
+            if status.map(|s| s.success()).unwrap_or(false) && generated.is_file() {
+                fs::rename(&generated, out_png).is_ok()
+            } else {
+                let _ = fs::remove_file(&generated);
+                false
+            }
+        }
+        MediaKind::Video => {
+            let s1 = Command::new("ffmpegthumbnailer")
+                .args(["-i", src, "-o"])
+                .arg(&tmp_png)
+                .args(["-s", "520", "-q", "8"])
+                .status();
+            if s1.map(|s| s.success()).unwrap_or(false) && tmp_png.is_file() {
+                fs::rename(&tmp_png, out_png).is_ok()
+            } else {
+                let s2 = Command::new("ffmpeg")
+                    .args(["-y", "-loglevel", "error", "-ss", "00:00:03", "-i", src, "-frames:v", "1", "-vf", "scale=520:-1"])
+                    .arg(&tmp_png)
+                    .status();
+                if s2.map(|s| s.success()).unwrap_or(false) && tmp_png.is_file() {
+                    fs::rename(&tmp_png, out_png).is_ok()
+                } else {
+                    let _ = fs::remove_file(&tmp_png);
+                    false
+                }
+            }
+        }
+    };
+    ok && out_png.is_file()
 }

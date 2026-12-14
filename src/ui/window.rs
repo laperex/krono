@@ -41,6 +41,8 @@ pub struct KronoUi {
     pub tex_cache: RefCell<HashMap<String, gdk::Texture>>,
     pub query_seq: Arc<AtomicU64>,
     pub async_pending: Arc<Mutex<Option<(u64, Vec<SearchItem>)>>>,
+    pub thumb_seq: Arc<AtomicU64>,
+    pub thumb_pending: Arc<Mutex<Option<u64>>>,
     pub dmenu_mode: bool,
 }
 
@@ -214,6 +216,8 @@ impl KronoUi {
             tex_cache: RefCell::new(HashMap::new()),
             query_seq: Arc::new(AtomicU64::new(0)),
             async_pending: Arc::new(Mutex::new(None)),
+            thumb_seq: Arc::new(AtomicU64::new(0)),
+            thumb_pending: Arc::new(Mutex::new(None)),
             dmenu_mode,
         });
 
@@ -288,7 +292,17 @@ impl KronoUi {
             self.mode_badge.set_visible(false);
         } else {
             self.search_icon.set_visible(false);
-            self.mode_badge.set_text(&eff_mode.badge_label().to_ascii_lowercase());
+            let label = if eff_mode == LauncherMode::Dmenu {
+                self.state
+                    .dmenu_prompt
+                    .read()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| "pick".to_string())
+            } else {
+                eff_mode.badge_label().to_ascii_lowercase()
+            };
+            self.mode_badge.set_text(&label);
             self.mode_badge.set_visible(true);
         }
 
@@ -376,7 +390,13 @@ impl KronoUi {
         if let Some(item) = items.get(sel) {
             if show_prev && item.has_preview() {
                 let mut cache = self.tex_cache.borrow_mut();
-                update_preview(&self.preview_box, &item.preview, &mut cache);
+                update_preview(
+                    &self.preview_box,
+                    &item.preview,
+                    &mut cache,
+                    &self.thumb_seq,
+                    &self.thumb_pending,
+                );
             } else {
                 self.preview_box.set_visible(false);
             }
@@ -695,7 +715,7 @@ fn badge_css_class(label: &str) -> &'static str {
         "qr" => "krono-tag-qr",
         "calc" | "unit" | "conv" | "color" => "krono-tag-calc",
         "ff tab" | "ff bm" | "ff hist" | "web" => "krono-tag-ff",
-        "file" | "dir" => "krono-tag-file",
+        "file" | "dir" | "pdf" | "video" => "krono-tag-file",
         "ssh" => "krono-tag-ssh",
         "emoji" => "krono-tag-emoji",
         "sys" => "krono-tag-sys",
@@ -991,6 +1011,16 @@ fn start_async_merger(ui: &Rc<KronoUi>) {
         if let Some((seq, extras)) = pending {
             if seq == u.query_seq.load(Ordering::SeqCst) {
                 u.merge_async_results(extras);
+            }
+        }
+        let thumb_ready = u
+            .thumb_pending
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(tseq) = thumb_ready {
+            if tseq == u.thumb_seq.load(Ordering::SeqCst) {
+                u.sync_selection_ui();
             }
         }
         glib::ControlFlow::Continue

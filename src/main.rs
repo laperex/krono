@@ -30,7 +30,7 @@ fn print_usage() {
            krono show   [--mode <mode>] [query]  Show launcher\n\
            krono hide                            Hide launcher\n\
            krono reload-theme                    Reload palette.json CSS\n\
-           krono dmenu                           Read stdin lines as picker and print selection\n\
+           krono dmenu [-p <prompt>] [--allow-custom]  Read stdin lines and print selection\n\
            krono quit                            Stop running daemon\n\n\
          Modes: all, apps, windows, clipboard, qr, calc, emoji, ssh, firefox, commands, files, vscode, power"
     );
@@ -72,7 +72,7 @@ fn main() {
             print_usage();
         }
         "daemon" => run_daemon(),
-        "dmenu" => run_dmenu(),
+        "dmenu" => run_dmenu(args.get(1..).unwrap_or(&[])),
         "hide" => {
             if let Err(e) = send_command(&IpcCommand::Hide) {
                 eprintln!("{e}");
@@ -139,7 +139,27 @@ fn main() {
     }
 }
 
-fn run_dmenu() {
+fn run_dmenu(args: &[String]) {
+    let mut prompt: Option<String> = None;
+    let mut allow_custom = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-p" | "--prompt" => {
+                if let Some(v) = args.get(i + 1) {
+                    prompt = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--allow-custom" => {
+                allow_custom = true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     let lines: Vec<String> = input
@@ -151,6 +171,8 @@ fn run_dmenu() {
     let cfg = load_config();
     let state = AppState::new(cfg);
     *state.dmenu_lines.write().unwrap() = lines;
+    *state.dmenu_prompt.write().unwrap() = prompt;
+    *state.dmenu_allow_custom.write().unwrap() = allow_custom;
 
     let app = Application::builder()
         .application_id("org.laperex.krono.dmenu")
@@ -163,7 +185,6 @@ fn run_dmenu() {
         ui.show_with_mode(LauncherMode::Dmenu, None);
     });
     app.run_with_args::<&str>(&[]);
-    let _ = std::fs::remove_file(ipc::socket_path());
 }
 
 fn run_daemon() {

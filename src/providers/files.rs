@@ -1,8 +1,9 @@
 use crate::config::{Config, expand_tilde};
-use crate::model::{ActionSpec, ExecOutcome, IconSource, PreviewContent, SearchItem};
+use crate::model::{ActionSpec, ExecOutcome, IconSource, MediaKind, PreviewContent, SearchItem};
 use crate::util::{open_url, spawn_in_terminal};
 use std::fs;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub fn query_files(raw: &str, explicit_mode: bool, cfg: &Config) -> Vec<SearchItem> {
@@ -85,7 +86,7 @@ pub fn query_files(raw: &str, explicit_mode: bool, cfg: &Config) -> Vec<SearchIt
         .collect()
 }
 
-fn path_to_item(path_str: &str, score: i64) -> SearchItem {
+pub fn path_to_item(path_str: &str, score: i64) -> SearchItem {
     let p = PathBuf::from(path_str);
     let is_dir = p.is_dir();
     let name = p
@@ -98,14 +99,21 @@ fn path_to_item(path_str: &str, score: i64) -> SearchItem {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let is_img = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg");
+    let is_img = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp");
+    let is_pdf = ext == "pdf";
+    let is_video = matches!(
+        ext.as_str(),
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "flv" | "wmv" | "ts"
+    );
 
     let icon = if is_dir {
         IconSource::ThemeName("folder".into())
     } else if is_img {
         IconSource::FilePath(path_str.to_string())
-    } else if ext == "pdf" {
+    } else if is_pdf {
         IconSource::ThemeName("application-pdf".into())
+    } else if is_video {
+        IconSource::ThemeName("video-x-generic".into())
     } else {
         IconSource::ThemeName("text-x-generic".into())
     };
@@ -118,30 +126,88 @@ fn path_to_item(path_str: &str, score: i64) -> SearchItem {
                 format!("{} B", m.len())
             } else if m.len() < 1024 * 1024 {
                 format!("{:.1} KiB", m.len() as f64 / 1024.0)
-            } else {
+            } else if m.len() < 1024 * 1024 * 1024 {
                 format!("{:.1} MiB", m.len() as f64 / (1024.0 * 1024.0))
+            } else {
+                format!("{:.2} GiB", m.len() as f64 / (1024.0 * 1024.0 * 1024.0))
             }
         })
         .unwrap_or_else(|_| String::new());
+
+    let meta = vec![
+        (
+            "Type".into(),
+            if is_dir {
+                "Folder".into()
+            } else if is_pdf {
+                "PDF Document".into()
+            } else if is_video {
+                format!("{} Video", ext.to_ascii_uppercase())
+            } else if ext.is_empty() {
+                "File".into()
+            } else {
+                format!("{} File", ext.to_ascii_uppercase())
+            },
+        ),
+        ("Size".into(), size_str),
+        ("Path".into(), path_str.to_string()),
+    ];
 
     let preview = if is_img {
         PreviewContent::Image {
             path: path_str.to_string(),
             heading: name.clone(),
-            meta: vec![("Path".into(), path_str.to_string()), ("Size".into(), size_str.clone())],
+            meta,
+        }
+    } else if is_pdf {
+        PreviewContent::FileMedia {
+            path: path_str.to_string(),
+            kind: MediaKind::Pdf,
+            heading: name.clone(),
+            meta,
+        }
+    } else if is_video {
+        PreviewContent::FileMedia {
+            path: path_str.to_string(),
+            kind: MediaKind::Video,
+            heading: name.clone(),
+            meta,
+        }
+    } else if !is_dir {
+        if let Some(snippet) = read_text_preview(&p) {
+            PreviewContent::Text {
+                heading: name.clone(),
+                body: snippet,
+                meta,
+            }
+        } else {
+            PreviewContent::Text {
+                heading: name.clone(),
+                body: path_str.to_string(),
+                meta,
+            }
         }
     } else {
+        let dir_body = list_dir_preview(&p);
         PreviewContent::Text {
             heading: name.clone(),
-            body: path_str.to_string(),
-            meta: vec![("Type".into(), if is_dir { "Folder" } else { "File" }.into()), ("Size".into(), size_str)],
+            body: dir_body,
+            meta,
         }
     };
 
     SearchItem {
         id: format!("file:{path_str}"),
         provider_id: "files",
-        badge: if is_dir { "DIR" } else { "FILE" },
+        badge: if is_dir {
+            "DIR"
+        } else if is_pdf {
+            "PDF"
+        } else if is_video {
+            "VIDEO"
+        } else {
+            "FILE"
+        },
         title: name,
         subtitle: path_str.to_string(),
         icon,
@@ -169,6 +235,45 @@ fn path_to_item(path_str: &str, score: i64) -> SearchItem {
                 closes_launcher: true,
             },
         ],
+    }
+}
+
+fn read_text_preview(p: &Path) -> Option<String> {
+    let mut f = fs::File::open(p).ok()?;
+    let mut buf = [0u8; 2048];
+    let n = f.read(&mut buf).ok()?;
+    if n == 0 || buf[..n].contains(&0) {
+        return None;
+    }
+    let text = std::str::from_utf8(&buf[..n]).ok()?;
+    let lines: Vec<&str> = text.lines().take(20).collect();
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+fn list_dir_preview(p: &Path) -> String {
+    let Ok(entries) = fs::read_dir(p) else {
+        return p.to_string_lossy().to_string();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .take(18)
+        .map(|e| {
+            let mut n = e.file_name().to_string_lossy().to_string();
+            if e.path().is_dir() {
+                n.push('/');
+            }
+            n
+        })
+        .collect();
+    names.sort();
+    if names.is_empty() {
+        "(empty directory)".to_string()
+    } else {
+        names.join("\n")
     }
 }
 

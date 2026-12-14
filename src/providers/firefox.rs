@@ -133,7 +133,7 @@ fn resolve_fftabs_favicon(favicon_url: &str) -> Option<String> {
     None
 }
 
-fn sha1_hex(data: &[u8]) -> String {
+pub fn sha1_hex(data: &[u8]) -> String {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
     let bit_len = (data.len() as u64) * 8;
     let mut msg = data.to_vec();

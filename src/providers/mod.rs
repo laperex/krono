@@ -66,6 +66,8 @@ pub struct AppState {
     pub cached_tabs: RwLock<Vec<firefox::FftabEntry>>,
     pub cached_clip: RwLock<Vec<clipboard::ClipEntry>>,
     pub dmenu_lines: RwLock<Vec<String>>,
+    pub dmenu_prompt: RwLock<Option<String>>,
+    pub dmenu_allow_custom: RwLock<bool>,
 }
 
 impl AppState {
@@ -87,6 +89,8 @@ impl AppState {
             cached_tabs: RwLock::new(Vec::new()),
             cached_clip: RwLock::new(Vec::new()),
             dmenu_lines: RwLock::new(Vec::new()),
+            dmenu_prompt: RwLock::new(None),
+            dmenu_allow_custom: RwLock::new(false),
         })
     }
 
@@ -189,27 +193,57 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
     match eff_mode {
         LauncherMode::Dmenu => {
             let lines = state.dmenu_lines.read().unwrap();
+            let allow_custom = *state.dmenu_allow_custom.read().unwrap();
             for (idx, line) in lines.iter().enumerate() {
                 if let Some(s) = fuzzy_score(&mut matcher, &pattern, line) {
-                    items.push(SearchItem {
-                        id: format!("dmenu:{idx}"),
-                        provider_id: "dmenu",
-                        badge: "pick",
-                        title: line.clone(),
-                        subtitle: String::new(),
-                        icon: IconSource::Glyph("󰄬".into()),
-                        copy_value: Some(line.clone()),
-                        payload: line.clone(),
-                        score: s + 100,
-                        preview: PreviewContent::None,
-                        actions: vec![ActionSpec {
-                            id: "pick".into(),
-                            label: "Select".into(),
-                            shortcut: "Enter".into(),
-                            closes_launcher: true,
-                        }],
-                    });
+                    let p = std::path::Path::new(line);
+                    if (line.starts_with('/') || line.starts_with("~/")) && p.exists() {
+                        let mut item = files::path_to_item(line, s + 100);
+                        item.id = format!("dmenu:{idx}");
+                        item.provider_id = "dmenu";
+                        item.payload = line.clone();
+                        items.push(item);
+                    } else {
+                        items.push(SearchItem {
+                            id: format!("dmenu:{idx}"),
+                            provider_id: "dmenu",
+                            badge: "pick",
+                            title: line.clone(),
+                            subtitle: String::new(),
+                            icon: IconSource::Glyph("󰄬".into()),
+                            copy_value: Some(line.clone()),
+                            payload: line.clone(),
+                            score: s + 100,
+                            preview: PreviewContent::None,
+                            actions: vec![ActionSpec {
+                                id: "pick".into(),
+                                label: "Select".into(),
+                                shortcut: "Enter".into(),
+                                closes_launcher: true,
+                            }],
+                        });
+                    }
                 }
+            }
+            if allow_custom && !q.is_empty() && !lines.iter().any(|l| l == q) {
+                items.push(SearchItem {
+                    id: "dmenu:custom".into(),
+                    provider_id: "dmenu",
+                    badge: "custom",
+                    title: q.to_string(),
+                    subtitle: "Use custom input".into(),
+                    icon: IconSource::Glyph("󰌑".into()),
+                    copy_value: Some(q.to_string()),
+                    payload: q.to_string(),
+                    score: 50,
+                    preview: PreviewContent::None,
+                    actions: vec![ActionSpec {
+                        id: "pick".into(),
+                        label: "Submit".into(),
+                        shortcut: "Enter".into(),
+                        closes_launcher: true,
+                    }],
+                });
             }
         }
         LauncherMode::Qr => {

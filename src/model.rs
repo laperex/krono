@@ -98,6 +98,12 @@ pub enum IconSource {
     Glyph(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Pdf,
+    Video,
+}
+
 #[derive(Debug, Clone)]
 pub enum PreviewContent {
     None,
@@ -112,6 +118,12 @@ pub enum PreviewContent {
     },
     Image {
         path: String,
+        heading: String,
+        meta: Vec<(String, String)>,
+    },
+    FileMedia {
+        path: String,
+        kind: MediaKind,
         heading: String,
         meta: Vec<(String, String)>,
     },
