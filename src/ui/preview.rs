@@ -1,14 +1,19 @@
 use crate::model::{MediaKind, PreviewContent};
-use crate::providers::firefox::sha1_hex;
 use crate::providers::qr::render_qr_texture;
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, ContentFit, DrawingArea, Label, Orientation, Picture};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+static FAILED_THUMBS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn failed_set() -> &'static Mutex<HashSet<String>> {
+    FAILED_THUMBS.get_or_init(|| Mutex::new(HashSet::new()))
+}
 
 pub fn update_preview(
     container: &GtkBox,
@@ -117,8 +122,7 @@ pub fn update_preview(
             title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             container.append(&title);
 
-            let thumb_path = thumb_file_for(path, *kind);
-            if thumb_path.is_file() {
+            if let Some(thumb_path) = find_existing_freedesktop_thumb(path) {
                 let key = thumb_path.to_string_lossy().to_string();
                 let tex = if let Some(cached) = tex_cache.get(&key) {
                     Some(cached.clone())
@@ -139,30 +143,41 @@ pub fn update_preview(
                     pic.set_margin_bottom(8);
                     container.append(&pic);
                 }
-            } else {
-                let status = Label::new(Some(match kind {
-                    MediaKind::Pdf => "Rendering PDF preview…",
-                    MediaKind::Video => "Generating video frame…",
-                }));
+            } else if failed_set()
+                .lock()
+                .map(|s| s.contains(path))
+                .unwrap_or(false)
+            {
+                let status = Label::new(Some("No thumbnail available"));
                 status.add_css_class("krono-row-sub");
                 status.set_xalign(0.0);
-                status.set_margin_top(12);
-                status.set_margin_bottom(12);
+                status.set_margin_top(10);
+                status.set_margin_bottom(10);
+                container.append(&status);
+            } else {
+                let status = Label::new(Some("Loading thumbnail…"));
+                status.add_css_class("krono-row-sub");
+                status.set_xalign(0.0);
+                status.set_margin_top(10);
+                status.set_margin_bottom(10);
                 container.append(&status);
 
                 let src_path = path.clone();
-                let out_path = thumb_path.clone();
+                let out_path = large_freedesktop_thumb_path(path);
                 let media_kind = *kind;
                 let seq_ref = thumb_seq.clone();
                 let pend_ref = thumb_pending.clone();
                 std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(45));
+                    std::thread::sleep(std::time::Duration::from_millis(30));
                     if seq_ref.load(Ordering::SeqCst) != seq {
                         return;
                     }
-                    if generate_media_thumb(&src_path, &out_path, media_kind)
-                        && seq_ref.load(Ordering::SeqCst) == seq
-                    {
+                    if !generate_media_thumb(&src_path, &out_path, media_kind) {
+                        if let Ok(mut s) = failed_set().lock() {
+                            s.insert(src_path);
+                        }
+                    }
+                    if seq_ref.load(Ordering::SeqCst) == seq {
                         if let Ok(mut slot) = pend_ref.lock() {
                             *slot = Some(seq);
                         }
@@ -283,39 +298,72 @@ fn append_meta(container: &GtkBox, meta: &[(String, String)]) {
     container.append(&box_meta);
 }
 
-fn thumb_file_for(path: &str, kind: MediaKind) -> PathBuf {
-    let dir = dirs::runtime_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("krono-file-thumbs");
+fn freedesktop_cache_root() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join(".cache"))
+        .join("thumbnails")
+}
+
+fn freedesktop_thumb_hash(path: &str) -> String {
+    let abs = fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    let abs_str = abs.to_string_lossy();
+    let mut uri = String::from("file://");
+    for b in abs_str.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                uri.push(*b as char);
+            }
+            _ => uri.push_str(&format!("%{b:02X}")),
+        }
+    }
+    md5_hex(uri.as_bytes())
+}
+
+fn find_existing_freedesktop_thumb(path: &str) -> Option<PathBuf> {
+    let hash = freedesktop_thumb_hash(path);
+    let root = freedesktop_cache_root();
+    for size in ["xx-large", "x-large", "large", "normal"] {
+        let p = root.join(size).join(format!("{hash}.png"));
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn large_freedesktop_thumb_path(path: &str) -> PathBuf {
+    let hash = freedesktop_thumb_hash(path);
+    let dir = freedesktop_cache_root().join("large");
     let _ = fs::create_dir_all(&dir);
-    let mtime = fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let tag = match kind {
-        MediaKind::Pdf => "pdf",
-        MediaKind::Video => "vid",
-    };
-    let key = sha1_hex(format!("{tag}:{path}:{mtime}").as_bytes());
-    dir.join(format!("{key}.png"))
+    dir.join(format!("{hash}.png"))
 }
 
 fn generate_media_thumb(src: &str, out_png: &Path, kind: MediaKind) -> bool {
     if out_png.is_file() {
         return true;
     }
-    let tmp_png = out_png.with_extension("part.png");
+    let abs_src = fs::canonicalize(src).unwrap_or_else(|_| PathBuf::from(src));
+    let Some(parent) = out_png.parent() else {
+        return false;
+    };
+    let _ = fs::create_dir_all(parent);
+    let stem = out_png
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("thumb");
+
     let ok = match kind {
         MediaKind::Pdf => {
-            let prefix = tmp_png.with_extension("");
+            let prefix_path = parent.join(format!(".krono_tmp_{stem}"));
+            let generated = parent.join(format!(".krono_tmp_{stem}.png"));
             let status = Command::new("pdftoppm")
-                .args(["-png", "-f", "1", "-l", "1", "-scale-to", "520", "-singlefile"])
-                .arg(src)
-                .arg(&prefix)
+                .args(["-png", "-f", "1", "-l", "1", "-scale-to", "256", "-singlefile"])
+                .arg(&abs_src)
+                .arg(&prefix_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .status();
-            let generated = prefix.with_extension("png");
             if status.map(|s| s.success()).unwrap_or(false) && generated.is_file() {
                 fs::rename(&generated, out_png).is_ok()
             } else {
@@ -324,17 +372,28 @@ fn generate_media_thumb(src: &str, out_png: &Path, kind: MediaKind) -> bool {
             }
         }
         MediaKind::Video => {
+            let tmp_png = parent.join(format!(".krono_tmp_{stem}.png"));
             let s1 = Command::new("ffmpegthumbnailer")
-                .args(["-i", src, "-o"])
+                .args(["-i"])
+                .arg(&abs_src)
+                .arg("-o")
                 .arg(&tmp_png)
-                .args(["-s", "520", "-q", "8"])
+                .args(["-s", "256", "-q", "8"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .status();
             if s1.map(|s| s.success()).unwrap_or(false) && tmp_png.is_file() {
                 fs::rename(&tmp_png, out_png).is_ok()
             } else {
                 let s2 = Command::new("ffmpeg")
-                    .args(["-y", "-loglevel", "error", "-ss", "00:00:03", "-i", src, "-frames:v", "1", "-vf", "scale=520:-1"])
+                    .args(["-y", "-loglevel", "error", "-ss", "00:00:03", "-i"])
+                    .arg(&abs_src)
+                    .args(["-frames:v", "1", "-vf", "scale=256:-1"])
                     .arg(&tmp_png)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
                     .status();
                 if s2.map(|s| s.success()).unwrap_or(false) && tmp_png.is_file() {
                     fs::rename(&tmp_png, out_png).is_ok()
@@ -346,4 +405,96 @@ fn generate_media_thumb(src: &str, out_png: &Path, kind: MediaKind) -> bool {
         }
     };
     ok && out_png.is_file()
+}
+
+fn md5_hex(input: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+
+    let mut msg = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut a0: u32 = 0x67452301;
+    let mut b0: u32 = 0xefcdab89;
+    let mut c0: u32 = 0x98badcfe;
+    let mut d0: u32 = 0x10325476;
+
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for i in 0..16 {
+            m[i] = u32::from_le_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let temp = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(
+                a.wrapping_add(f)
+                    .wrapping_add(K[i])
+                    .wrapping_add(m[g])
+                    .rotate_left(S[i]),
+            );
+            a = temp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    format!(
+        "{:08x}{:08x}{:08x}{:08x}",
+        a0.swap_bytes(),
+        b0.swap_bytes(),
+        c0.swap_bytes(),
+        d0.swap_bytes()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn freedesktop_md5_matches_dolphin() {
+        assert_eq!(
+            md5_hex(b"file:///home/laperex/Pictures/Misc/beach%202.png"),
+            "1259930f26305a03017eb84e67d127c9"
+        );
+        assert_eq!(
+            freedesktop_thumb_hash("/home/laperex/.temp/test.pdf"),
+            "2a3e8fbb414682063412f5d16fdbafb4"
+        );
+    }
 }
