@@ -340,22 +340,22 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
             for w in state.cached_windows.read().unwrap().iter() {
                 let hay = format!("{} {} {}", w.title, w.app_id, w.workspace);
                 if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                    let boost = if q.is_empty() { 160 } else { 230 };
+                    let boost = if q.is_empty() { 260 } else { 230 };
                     win_bucket.push(windows::window_to_item(w, &apps_idx, s + boost));
                 }
             }
-            push_capped(&mut items, win_bucket, if q.is_empty() { 6 } else { 5 });
+            push_capped(&mut items, win_bucket, if q.is_empty() { 12 } else { 8 });
 
             // 4. Desktop Applications
             let mut app_bucket = Vec::new();
             for a in &apps_idx.apps {
-                let hay = format!("{} {} {}", a.name, a.generic_name, a.keywords);
+                let hay = format!("{} {} {} {}", a.name, a.generic_name, a.keywords, a.exec);
                 if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
                     let boost = 180 + frec.boost(&format!("app:{}", a.id));
                     app_bucket.push(apps::app_to_item(a, s + boost));
                 }
             }
-            push_capped(&mut items, app_bucket, if q.is_empty() { 14 } else { 10 });
+            push_capped(&mut items, app_bucket, if q.is_empty() { 150 } else { 50 });
 
             // 5. User Commands, Scripts & $PATH Executables
             let mut cmd_bucket = Vec::new();
@@ -374,24 +374,24 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
                     if let Some(s) = fuzzy_score(&mut matcher, &pattern, bin) {
                         cmd_bucket.push(commands::shell_run_item(bin, s + 85));
                         bin_hits += 1;
-                        if bin_hits >= 4 {
+                        if bin_hits >= 6 {
                             break;
                         }
                     }
                 }
             }
-            push_capped(&mut items, cmd_bucket, if q.is_empty() { 4 } else { 6 });
+            push_capped(&mut items, cmd_bucket, if q.is_empty() { 8 } else { 10 });
 
             // 6. Firefox Open Tabs (fftabs)
             let mut tab_bucket = Vec::new();
             for t in state.cached_tabs.read().unwrap().iter() {
                 let hay = format!("{} {}", t.title, t.url);
                 if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                    let boost = if q.is_empty() { 90 } else { 155 };
+                    let boost = if q.is_empty() { 110 } else { 155 };
                     tab_bucket.push(firefox::fftab_to_item(t, s + boost));
                 }
             }
-            push_capped(&mut items, tab_bucket, if q.is_empty() { 3 } else { 5 });
+            push_capped(&mut items, tab_bucket, if q.is_empty() { 6 } else { 8 });
 
             if !q.is_empty() {
                 // 7. Clipboard History (when query >= 2 chars)

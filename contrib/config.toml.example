@@ -24,13 +24,13 @@ border_width = 0
 # border_color = "#cba6f7"
 
 [behavior]
-max_results = 45
+max_results = 150
 close_on_focus_loss = false
 show_preview_pane = true
 script_dirs = ["~/.local/bin/scripts", "~/.local/bin"]
 enable_files_in_unified = true
 fd_search_dir = "~"
-fd_max_results_unified = 8
+fd_max_results_unified = 10
 fd_exclude = [".git", "node_modules", "target", ".cache", ".cargo"]
 
 [firefox]

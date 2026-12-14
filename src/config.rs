@@ -119,7 +119,7 @@ impl Default for ThemeConfig {
 impl Default for BehaviorConfig {
     fn default() -> Self {
         Self {
-            max_results: 45,
+            max_results: 150,
             close_on_focus_loss: false,
             show_preview_pane: true,
             script_dirs: vec![
@@ -128,7 +128,7 @@ impl Default for BehaviorConfig {
             ],
             enable_files_in_unified: true,
             fd_search_dir: "~".to_string(),
-            fd_max_results_unified: 8,
+            fd_max_results_unified: 10,
             fd_exclude: vec![
                 ".git".into(),
                 "node_modules".into(),
