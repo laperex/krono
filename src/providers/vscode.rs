@@ -182,7 +182,7 @@ mod tests {
         let item = vscode_to_item(
             &VscodeWorkspace {
                 name: "krono".into(),
-                path: "/home/laperex/Programming/krono".into(),
+                path: "/tmp/krono".into(),
                 binary: "code-insiders",
             },
             100,
