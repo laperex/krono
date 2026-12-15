@@ -39,10 +39,10 @@ pub const POWER_ACTIONS: &[PowerAction] = &[
     PowerAction {
         id: "logout",
         title: "Logout Session",
-        subtitle: "Exit Niri / KDE Plasma session",
+        subtitle: "Exit Niri / MangoWM / KDE Plasma session",
         icon: "system-log-out",
         keywords: "logout exit quit",
-        cmd: "if [ -n \"$NIRI_SOCKET\" ]; then niri msg action quit --skip-confirmation; else qdbus6 org.kde.Shutdown /Shutdown logout || loginctl terminate-user \"$USER\"; fi",
+        cmd: "if [ -n \"$NIRI_SOCKET\" ]; then niri msg action quit --skip-confirmation; elif [ -n \"$MANGO_INSTANCE_SIGNATURE\" ]; then mmsg dispatch quit; else qdbus6 org.kde.Shutdown /Shutdown logout || loginctl terminate-user \"$USER\"; fi",
     },
     PowerAction {
         id: "reboot",

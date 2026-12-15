@@ -57,6 +57,15 @@ pub fn list_windows() -> Vec<WindowEntry> {
         }
     }
 
+    if env::var("MANGO_INSTANCE_SIGNATURE")
+        .map(|s| !s.is_empty())
+        .unwrap_or(false)
+    {
+        if let Some(wins) = list_mango_windows() {
+            return wins;
+        }
+    }
+
     if env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok() {
         if let Some(wins) = list_hypr_windows() {
             return wins;
@@ -121,6 +130,102 @@ fn list_niri_windows(sock_path: &str) -> Option<Vec<WindowEntry>> {
                 is_focused: w.is_focused,
             });
         }
+    }
+    Some(out)
+}
+
+fn list_mango_windows() -> Option<Vec<WindowEntry>> {
+    let out = Command::new("mmsg").args(["get", "all-clients"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let focus_out = Command::new("mmsg")
+        .args(["get", "focusing-client"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+    parse_mango_windows(&String::from_utf8_lossy(&out.stdout), focus_out.as_deref())
+}
+
+fn json_id_string(v: &serde_json::Value) -> Option<String> {
+    v.as_u64()
+        .map(|n| n.to_string())
+        .or_else(|| v.as_i64().map(|n| n.to_string()))
+        .or_else(|| v.as_str().map(str::to_string))
+}
+
+fn format_mango_workspace(item: &serde_json::Value) -> String {
+    if let Some(ws) = item.get("workspace").and_then(|v| v.as_str()) {
+        if !ws.is_empty() {
+            return ws.to_string();
+        }
+    }
+    if let Some(tag) = item.get("tags").and_then(|v| v.as_u64()) {
+        if tag > 0 {
+            let idx = tag.trailing_zeros() + 1;
+            return format!("Tag {idx}");
+        }
+    } else if let Some(arr) = item.get("tags").and_then(|v| v.as_array()) {
+        let joined: Vec<String> = arr.iter().filter_map(json_id_string).collect();
+        if !joined.is_empty() {
+            return format!("Tag {}", joined.join(","));
+        }
+    }
+    if let Some(mon) = item.get("monitor").and_then(|v| v.as_str()) {
+        if !mon.is_empty() {
+            return mon.to_string();
+        }
+    }
+    "-".to_string()
+}
+
+pub fn parse_mango_windows(all_clients_json: &str, focusing_json: Option<&str>) -> Option<Vec<WindowEntry>> {
+    let root: serde_json::Value = serde_json::from_str(all_clients_json).ok()?;
+    let arr = root
+        .as_array()
+        .or_else(|| root.get("clients").and_then(|c| c.as_array()))?;
+
+    let focused_id = focusing_json
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .and_then(|v| {
+            v.get("id")
+                .or_else(|| v.get("client").and_then(|c| c.get("id")))
+                .and_then(json_id_string)
+        });
+
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(id) = item.get("id").and_then(json_id_string) else {
+            continue;
+        };
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(untitled)")
+            .to_string();
+        let app_id = item
+            .get("appid")
+            .or_else(|| item.get("app_id"))
+            .or_else(|| item.get("class"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let is_focused = item
+            .get("is_focused")
+            .or_else(|| item.get("focused"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| focused_id.as_deref() == Some(id.as_str()));
+
+        out.push(WindowEntry {
+            backend: "mango",
+            id,
+            title,
+            app_id,
+            workspace: format_mango_workspace(item),
+            is_focused,
+        });
     }
     Some(out)
 }
@@ -344,6 +449,34 @@ pub fn execute_window(payload: &str, action: &str) -> Result<ExecOutcome, String
                 Ok(ExecOutcome::Close)
             }
         }
+        "mango" => {
+            if action == "close" {
+                let target = format!("client,{id}");
+                let ok = Command::new("mmsg")
+                    .args(["dispatch", "killclient", &target])
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                if !ok {
+                    return Err("mmsg killclient failed".into());
+                }
+                Ok(ExecOutcome::KeepOpenAndRefresh)
+            } else {
+                let arg = format!("focusid,{id}");
+                let ok = Command::new("mmsg")
+                    .args(["dispatch", &arg])
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                if !ok {
+                    let target = format!("client,{id}");
+                    let _ = Command::new("mmsg")
+                        .args(["dispatch", "focusid", &target])
+                        .spawn();
+                }
+                Ok(ExecOutcome::Close)
+            }
+        }
         "hypr" => {
             let arg = format!("address:{id}");
             let cmd = if action == "close" {
@@ -415,5 +548,26 @@ pub fn execute_window(payload: &str, action: &str) -> Result<ExecOutcome, String
             })
         }
         _ => Err("unsupported window backend".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_mango_windows_supports_clients_object_and_focusing_id() {
+        let json = r#"{"clients":[{"id":4,"title":"nvim","appid":"foot","tags":2},{"id":7,"title":"Docs","app_id":"firefox","monitor":"eDP-1"}]}"#;
+        let focus = r#"{"id":7,"title":"Docs"}"#;
+        let wins = parse_mango_windows(json, Some(focus)).expect("mango JSON should parse");
+        assert_eq!(wins.len(), 2);
+        assert_eq!(wins[0].backend, "mango");
+        assert_eq!(wins[0].id, "4");
+        assert_eq!(wins[0].app_id, "foot");
+        assert_eq!(wins[0].workspace, "Tag 2");
+        assert!(!wins[0].is_focused);
+        assert_eq!(wins[1].id, "7");
+        assert_eq!(wins[1].workspace, "eDP-1");
+        assert!(wins[1].is_focused);
     }
 }
