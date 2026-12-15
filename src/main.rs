@@ -119,8 +119,8 @@ fn main() {
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .spawn();
-                    for _ in 0..40 {
-                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    for _ in 0..120 {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
                         if send_command(&IpcCommand::Show {
                             mode,
                             query: query.clone(),

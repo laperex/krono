@@ -1,5 +1,5 @@
 pkgname=krono
-pkgver=0.1.8
+pkgver=0.1.9
 pkgrel=1
 pkgdesc="Sleek, square-edge, transparent Wayland launcher inspired by KDE KRunner and Dux Shell"
 arch=('x86_64')
