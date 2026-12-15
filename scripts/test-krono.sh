@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BIN="/home/laperex/Programming/krono/target/release/krono"
+BIN="target/release/krono"
 
 if [[ ! -x "$BIN" ]]; then
     echo "Building krono release binary..."
-    (cd /home/laperex/Programming/krono && cargo build --release)
+    cargo build --release
 fi
 
 if [[ $# -eq 0 ]]; then

@@ -28,11 +28,6 @@ It runs as a persistent background user daemon (`systemd --user`) for sub-10ms t
 
 ### Build & Install via `makepkg`
 
-```bash
-cd ~/Programming/krono
-makepkg -si
-```
-
 This installs:
 - `/usr/bin/krono`
 - `/usr/lib/systemd/user/krono.service`
@@ -170,7 +165,7 @@ Apply config changes by restarting the daemon:
 ```bash
 systemctl --user restart krono.service
 # or if testing standalone:
-~/Programming/krono/scripts/test-krono.sh restart
+./scripts/test-krono.sh restart
 ```
 
 ---
