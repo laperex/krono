@@ -31,7 +31,7 @@ fn print_usage() {
            krono show   [--mode <mode>] [query]  Show launcher\n\
            krono hide                            Hide launcher\n\
            krono reload-theme                    Reload palette.json CSS\n\
-           krono dmenu [-p <prompt>] [--allow-custom]  Read stdin lines and print selection\n\
+           krono dmenu [-p <prompt>] [--mesg <text>] [--allow-custom] [--password]\n\
            krono quit                            Stop running daemon\n\
            krono --version | -V                  Show version\n\n\
          Modes: all, apps, windows, clipboard, qr, calc, emoji, ssh, firefox, commands, files, vscode, power",
@@ -208,7 +208,9 @@ fn apply_renderer_env(cfg: &crate::config::Config) {
 
 fn run_dmenu(args: &[String]) {
     let mut prompt: Option<String> = None;
+    let mut mesg: Option<String> = None;
     let mut allow_custom = false;
+    let mut password = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -219,7 +221,18 @@ fn run_dmenu(args: &[String]) {
                     continue;
                 }
             }
+            "--mesg" | "-m" => {
+                if let Some(v) = args.get(i + 1) {
+                    mesg = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+            }
             "--allow-custom" => {
+                allow_custom = true;
+            }
+            "--password" => {
+                password = true;
                 allow_custom = true;
             }
             _ => {}
@@ -233,16 +246,20 @@ fn run_dmenu(args: &[String]) {
 
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
-    let lines: Vec<String> = input
-        .lines()
-        .map(|l| l.trim_end().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
+    let lines: Vec<String> = if password {
+        Vec::new()
+    } else {
+        input
+            .lines()
+            .map(|l| l.trim_end().to_string())
+            .filter(|l| !l.is_empty())
+            .collect()
+    };
 
     let cfg = load_config();
     apply_renderer_env(&cfg);
     log_msg(&format!(
-        "krono v{} dmenu start lines={} prompt={:?}",
+        "krono v{} dmenu start lines={} prompt={:?} password={password}",
         env!("CARGO_PKG_VERSION"),
         lines.len(),
         prompt
@@ -253,7 +270,9 @@ fn run_dmenu(args: &[String]) {
     let state = AppState::new(cfg);
     *state.dmenu_lines.write().unwrap() = lines;
     *state.dmenu_prompt.write().unwrap() = prompt;
+    *state.dmenu_mesg.write().unwrap() = mesg;
     *state.dmenu_allow_custom.write().unwrap() = allow_custom;
+    *state.dmenu_password.write().unwrap() = password;
 
     let app = Application::builder()
         .application_id("org.laperex.krono.dmenu")

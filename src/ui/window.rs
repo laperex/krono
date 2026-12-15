@@ -258,8 +258,20 @@ impl KronoUi {
         self.action_drawer_open.set(false);
         self.actions_bar.set_visible(false);
         self.alt_bar.set_visible(false);
-        self.notice_label.set_text("");
-        self.notice_label.set_visible(false);
+        let is_pw = self.dmenu_mode && *self.state.dmenu_password.read().unwrap();
+        self.entry.set_visibility(!is_pw);
+        if let Some(ref msg) = *self.state.dmenu_mesg.read().unwrap() {
+            if self.dmenu_mode && !msg.trim().is_empty() {
+                self.notice_label.set_text(msg);
+                self.notice_label.set_visible(true);
+            } else {
+                self.notice_label.set_text("");
+                self.notice_label.set_visible(false);
+            }
+        } else {
+            self.notice_label.set_text("");
+            self.notice_label.set_visible(false);
+        }
 
         let q_text = initial_query.unwrap_or_default();
         let ph = mode.placeholder();

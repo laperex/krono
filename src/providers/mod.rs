@@ -74,7 +74,9 @@ pub struct AppState {
     pub cached_clip: RwLock<Vec<clipboard::ClipEntry>>,
     pub dmenu_lines: RwLock<Vec<String>>,
     pub dmenu_prompt: RwLock<Option<String>>,
+    pub dmenu_mesg: RwLock<Option<String>>,
     pub dmenu_allow_custom: RwLock<bool>,
+    pub dmenu_password: RwLock<bool>,
 }
 
 impl AppState {
@@ -97,7 +99,9 @@ impl AppState {
             cached_clip: RwLock::new(Vec::new()),
             dmenu_lines: RwLock::new(Vec::new()),
             dmenu_prompt: RwLock::new(None),
+            dmenu_mesg: RwLock::new(None),
             dmenu_allow_custom: RwLock::new(false),
+            dmenu_password: RwLock::new(false),
         })
     }
 
@@ -323,57 +327,23 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
 
     match eff_mode {
         LauncherMode::Dmenu => {
-            let lines = state.dmenu_lines.read().unwrap();
-            let allow_custom = *state.dmenu_allow_custom.read().unwrap();
-            let mut scored: Vec<(usize, i64)> = Vec::new();
-            for (idx, line) in lines.iter().enumerate() {
-                if let Some(s) = fuzzy_score(&mut matcher, &pattern, line) {
-                    scored.push((idx, s + 100));
-                }
-            }
-            scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            scored.truncate(cfg.behavior.max_results);
-
-            for (idx, score) in scored {
-                let line = &lines[idx];
-                if line.starts_with('/') || line.starts_with("~/") {
-                    let mut item = files::path_to_item(line, score);
-                    item.id = format!("dmenu:{idx}");
-                    item.provider_id = "dmenu";
-                    item.payload = line.clone();
-                    items.push(item);
+            let password = *state.dmenu_password.read().unwrap();
+            if password {
+                let dots = if raw_query.is_empty() {
+                    "Type password…".to_string()
                 } else {
-                    items.push(SearchItem {
-                        id: format!("dmenu:{idx}"),
-                        provider_id: "dmenu",
-                        badge: "pick",
-                        title: line.clone(),
-                        subtitle: String::new(),
-                        icon: IconSource::Glyph("󰄬".into()),
-                        copy_value: Some(line.clone()),
-                        payload: line.clone(),
-                        score,
-                        preview: PreviewContent::None,
-                        actions: vec![ActionSpec {
-                            id: "pick".into(),
-                            label: "Select".into(),
-                            shortcut: "Enter".into(),
-                            closes_launcher: true,
-                        }],
-                    });
-                }
-            }
-            if allow_custom && !q.is_empty() && !lines.iter().any(|l| l == q) {
+                    "•".repeat(raw_query.chars().count())
+                };
                 items.push(SearchItem {
-                    id: "dmenu:custom".into(),
+                    id: "dmenu:password".into(),
                     provider_id: "dmenu",
-                    badge: "custom",
-                    title: q.to_string(),
-                    subtitle: "Use custom input".into(),
-                    icon: IconSource::Glyph("󰌑".into()),
-                    copy_value: Some(q.to_string()),
-                    payload: q.to_string(),
-                    score: 50,
+                    badge: "auth",
+                    title: dots,
+                    subtitle: "Press Enter to authenticate".into(),
+                    icon: IconSource::Glyph("󰌋".into()),
+                    copy_value: None,
+                    payload: raw_query.to_string(),
+                    score: 100,
                     preview: PreviewContent::None,
                     actions: vec![ActionSpec {
                         id: "pick".into(),
@@ -382,6 +352,67 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
                         closes_launcher: true,
                     }],
                 });
+            } else {
+                let lines = state.dmenu_lines.read().unwrap();
+                let allow_custom = *state.dmenu_allow_custom.read().unwrap();
+                let mut scored: Vec<(usize, i64)> = Vec::new();
+                for (idx, line) in lines.iter().enumerate() {
+                    if let Some(s) = fuzzy_score(&mut matcher, &pattern, line) {
+                        scored.push((idx, s + 100));
+                    }
+                }
+                scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                scored.truncate(cfg.behavior.max_results);
+
+                for (idx, score) in scored {
+                    let line = &lines[idx];
+                    if line.starts_with('/') || line.starts_with("~/") {
+                        let mut item = files::path_to_item(line, score);
+                        item.id = format!("dmenu:{idx}");
+                        item.provider_id = "dmenu";
+                        item.payload = line.clone();
+                        items.push(item);
+                    } else {
+                        items.push(SearchItem {
+                            id: format!("dmenu:{idx}"),
+                            provider_id: "dmenu",
+                            badge: "pick",
+                            title: line.clone(),
+                            subtitle: String::new(),
+                            icon: IconSource::Glyph("󰄬".into()),
+                            copy_value: Some(line.clone()),
+                            payload: line.clone(),
+                            score,
+                            preview: PreviewContent::None,
+                            actions: vec![ActionSpec {
+                                id: "pick".into(),
+                                label: "Select".into(),
+                                shortcut: "Enter".into(),
+                                closes_launcher: true,
+                            }],
+                        });
+                    }
+                }
+                if allow_custom && !q.is_empty() && !lines.iter().any(|l| l == q) {
+                    items.push(SearchItem {
+                        id: "dmenu:custom".into(),
+                        provider_id: "dmenu",
+                        badge: "custom",
+                        title: q.to_string(),
+                        subtitle: "Use custom input".into(),
+                        icon: IconSource::Glyph("󰌑".into()),
+                        copy_value: Some(q.to_string()),
+                        payload: q.to_string(),
+                        score: 50,
+                        preview: PreviewContent::None,
+                        actions: vec![ActionSpec {
+                            id: "pick".into(),
+                            label: "Submit".into(),
+                            shortcut: "Enter".into(),
+                            closes_launcher: true,
+                        }],
+                    });
+                }
             }
         }
         LauncherMode::Qr => {
@@ -773,5 +804,16 @@ mod tests {
         assert!(!providers.contains("clipboard"));
         assert!(!Config::default().behavior.unified_has("clipboard"));
         assert!(!Config::default().behavior.unified_include_dirs);
+    }
+
+    #[test]
+    fn dmenu_password_masks_title_and_hides_copy_value() {
+        let state = AppState::new(Config::default());
+        *state.dmenu_password.write().unwrap() = true;
+        let (_m, _q, items) = query_fast(&state, LauncherMode::Dmenu, "secret12");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "••••••••");
+        assert_eq!(items[0].payload, "secret12");
+        assert!(items[0].copy_value.is_none());
     }
 }
