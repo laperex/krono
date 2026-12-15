@@ -259,35 +259,18 @@ impl KronoUi {
     }
 
     fn prewarm_app_icons(&self) {
-        self.state.ensure_apps();
         let Some(display) = gdk::Display::default() else {
             return;
         };
         let theme = IconTheme::for_display(&display);
         let icon_sz = self.state.cfg.read().unwrap().window.icon_size.clamp(16, 48);
-        let apps = self.state.apps.read().unwrap();
+        let (_, _, items) = query_fast(&self.state, LauncherMode::All, "");
         let mut names = self.icon_name_cache.borrow_mut();
         let mut paintables = self.icon_paintable_cache.borrow_mut();
-        for a in apps.apps.iter().take(24) {
-            let raw = &a.icon;
-            if raw.is_empty() || raw.starts_with('/') || paintables.contains_key(raw) {
-                continue;
+        for it in items.iter().take(36) {
+            if let IconSource::ThemeName(ref raw) = it.icon {
+                let _ = lookup_or_decode_icon(&theme, raw, icon_sz, &mut names, &mut paintables);
             }
-            let resolved = names
-                .entry(raw.clone())
-                .or_insert_with(|| resolve_icon_name_with_theme(&theme, raw))
-                .clone();
-            let p: gdk::Paintable = theme
-                .lookup_icon(
-                    &resolved,
-                    &[],
-                    icon_sz,
-                    2,
-                    gtk4::TextDirection::Ltr,
-                    gtk4::IconLookupFlags::empty(),
-                )
-                .upcast();
-            paintables.insert(raw.clone(), p);
         }
     }
 
@@ -370,7 +353,7 @@ impl KronoUi {
         }
         self.window.set_visible(false);
 
-        // Release preview widgets, decoded textures, list items, and transient snapshots.
+        // Release heavy preview textures & transient snapshots; keep All model warm when idle.
         while let Some(ch) = self.preview_box.first_child() {
             self.preview_box.remove(&ch);
         }
@@ -380,10 +363,12 @@ impl KronoUi {
             cache.clear();
             cache.shrink_to_fit();
         }
-        self.items.borrow_mut().clear();
-        self.string_model
-            .splice(0, self.string_model.n_items(), &[]);
         self.state.clear_transient_snapshots();
+        if self.dmenu_mode || self.base_mode.get() != LauncherMode::All || !self.entry.text().is_empty() {
+            self.items.borrow_mut().clear();
+            self.string_model
+                .splice(0, self.string_model.n_items(), &[]);
+        }
 
         if self.dmenu_mode {
             self.app.quit();
@@ -459,13 +444,24 @@ impl KronoUi {
         };
 
         let is_empty = results.is_empty();
-        let indices: Vec<String> = (0..results.len()).map(|i| i.to_string()).collect();
-        let idx_refs: Vec<&str> = indices.iter().map(String::as_str).collect();
+        let prev_len = self.string_model.n_items() as usize;
+        let same_ids = !is_empty
+            && prev_len == results.len()
+            && self
+                .items
+                .borrow()
+                .iter()
+                .zip(results.iter())
+                .all(|(a, b)| a.id == b.id);
         let sync_before = self.sync_count.get();
 
         *self.items.borrow_mut() = results;
-        self.string_model
-            .splice(0, self.string_model.n_items(), &idx_refs);
+        if !same_ids {
+            let indices: Vec<String> = (0..self.items.borrow().len()).map(|i| i.to_string()).collect();
+            let idx_refs: Vec<&str> = indices.iter().map(String::as_str).collect();
+            self.string_model
+                .splice(0, self.string_model.n_items(), &idx_refs);
+        }
 
         self.scroll.set_visible(!is_empty);
         self.empty_label.set_visible(is_empty);
@@ -837,28 +833,9 @@ fn setup_factory(factory: &SignalListItemFactory, ui: &Rc<KronoUi>) {
                         img.set_paintable(Some(&cached));
                     } else if let Some(display) = gdk::Display::default() {
                         let theme = IconTheme::for_display(&display);
-                        let resolved = {
-                            let mut names = ui.icon_name_cache.borrow_mut();
-                            names
-                                .entry(name.clone())
-                                .or_insert_with(|| resolve_icon_name_with_theme(&theme, name))
-                                .clone()
-                        };
-                        let paintable: gdk::Paintable = theme
-                            .lookup_icon(
-                                &resolved,
-                                &[],
-                                icon_sz,
-                                2,
-                                gtk4::TextDirection::Ltr,
-                                gtk4::IconLookupFlags::empty(),
-                            )
-                            .upcast();
+                        let mut names = ui.icon_name_cache.borrow_mut();
                         let mut cache = ui.icon_paintable_cache.borrow_mut();
-                        if cache.len() >= 256 {
-                            cache.clear();
-                        }
-                        cache.insert(name.clone(), paintable.clone());
+                        let paintable = lookup_or_decode_icon(&theme, name, icon_sz, &mut names, &mut cache);
                         img.set_paintable(Some(&paintable));
                     } else {
                         img.set_icon_name(Some(name));
@@ -926,6 +903,44 @@ fn badge_css_class(label: &str) -> &'static str {
         "sys" => "krono-tag-sys",
         _ => "krono-tag-app",
     }
+}
+
+fn lookup_or_decode_icon(
+    theme: &IconTheme,
+    name: &str,
+    icon_sz: i32,
+    name_cache: &mut HashMap<String, String>,
+    tex_cache: &mut HashMap<String, gdk::Paintable>,
+) -> gdk::Paintable {
+    if let Some(cached) = tex_cache.get(name) {
+        return cached.clone();
+    }
+    let resolved = name_cache
+        .entry(name.to_string())
+        .or_insert_with(|| resolve_icon_name_with_theme(theme, name))
+        .clone();
+    let icon_p = theme.lookup_icon(
+        &resolved,
+        &[],
+        icon_sz,
+        2,
+        gtk4::TextDirection::Ltr,
+        gtk4::IconLookupFlags::empty(),
+    );
+    let paintable: gdk::Paintable = icon_p
+        .file()
+        .and_then(|f| f.path())
+        .and_then(|p| {
+            gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(&p, icon_sz * 2, icon_sz * 2, true)
+                .ok()
+                .map(|pb| gdk::Texture::for_pixbuf(&pb).upcast::<gdk::Paintable>())
+        })
+        .unwrap_or_else(|| icon_p.upcast::<gdk::Paintable>());
+    if tex_cache.len() >= 256 {
+        tex_cache.clear();
+    }
+    tex_cache.insert(name.to_string(), paintable.clone());
+    paintable
 }
 
 fn resolve_icon_name_with_theme(theme: &IconTheme, name: &str) -> String {

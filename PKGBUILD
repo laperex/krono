@@ -1,5 +1,5 @@
 pkgname=krono
-pkgver=0.1.9
+pkgver=0.1.10
 pkgrel=1
 pkgdesc="Sleek, square-edge, transparent Wayland launcher inspired by KDE KRunner and Dux Shell"
 arch=('x86_64')
@@ -21,6 +21,7 @@ build() {
 package() {
     cd "$startdir"
     install -Dm755 "target/release/krono" "$pkgdir/usr/bin/krono"
+    install -Dm755 "target/release/krono-ctl" "$pkgdir/usr/bin/krono-ctl"
     install -Dm644 "contrib/krono.service" "$pkgdir/usr/lib/systemd/user/krono.service"
     install -Dm644 "README.md" "$pkgdir/usr/share/doc/krono/README.md"
     install -Dm644 "docs/DESIGN.md" "$pkgdir/usr/share/doc/krono/DESIGN.md"

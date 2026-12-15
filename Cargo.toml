@@ -1,8 +1,16 @@
 [package]
 name = "krono"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2024"
 description = "Sleek, square-edge, transparent Wayland launcher inspired by KDE KRunner and Dux Shell"
+
+[[bin]]
+name = "krono"
+path = "src/main.rs"
+
+[[bin]]
+name = "krono-ctl"
+path = "src/bin/krono_ctl.rs"
 
 [dependencies]
 gtk4 = { version = "^0.11.5", features = ["v4_6", "v4_12"] }
