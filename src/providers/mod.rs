@@ -41,7 +41,7 @@ impl FrecencyStore {
 
     pub fn boost(&self, id: &str) -> i64 {
         let c = self.counts.get(id).copied().unwrap_or(0) as i64;
-        (c * 18).min(240)
+        (c * 12).min(120)
     }
 
     pub fn record(&mut self, id: &str) {
@@ -306,6 +306,168 @@ fn fuzzy_score(matcher: &mut Matcher, pattern: &Pattern, haystack: &str) -> Opti
     pattern.score(u, matcher).map(|s| s as i64)
 }
 
+#[derive(Clone, Copy)]
+enum FieldRole {
+    Primary,
+    Secondary,
+    Tertiary,
+}
+
+#[derive(Clone, Copy)]
+struct TieredHit {
+    match_score: i64,
+    /// Quarter-weight multiplier (0..=4) for applying frecency boost
+    frec_quarters: i64,
+}
+
+fn is_sep_byte(b: u8) -> bool {
+    matches!(b, b' ' | b'-' | b'_' | b'/' | b'.' | b';' | b':' | b',' | b'(' | b')')
+}
+
+fn find_boundary_match(hay_low: &str, q_low: &str) -> (bool, bool) {
+    // Returns (starts_at_boundary, bounded_both_sides_exact_token)
+    let mut any_boundary = false;
+    let bytes = hay_low.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = hay_low[offset..].find(q_low) {
+        let start = offset + rel;
+        let end = start + q_low.len();
+        let left_ok = start == 0 || is_sep_byte(bytes[start - 1]);
+        let right_ok = end == bytes.len() || is_sep_byte(bytes[end]);
+        if left_ok && right_ok {
+            return (true, true);
+        }
+        if left_ok {
+            any_boundary = true;
+        }
+        offset = start + 1;
+        while offset < hay_low.len() && !hay_low.is_char_boundary(offset) {
+            offset += 1;
+        }
+    }
+    (any_boundary, false)
+}
+
+fn score_single_field(
+    matcher: &mut Matcher,
+    pattern: &Pattern,
+    q_low: &str,
+    field: &str,
+    role: FieldRole,
+) -> Option<TieredHit> {
+    let trimmed = field.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_s = fuzzy_score(matcher, pattern, trimmed)?;
+    let f_low = trimmed.to_ascii_lowercase();
+    let is_short = q_low.chars().count() <= 4;
+
+    match role {
+        FieldRole::Primary => {
+            if f_low == q_low {
+                return Some(TieredHit {
+                    match_score: raw_s + 260,
+                    frec_quarters: 4,
+                });
+            }
+            if f_low.starts_with(q_low) {
+                return Some(TieredHit {
+                    match_score: raw_s + 175,
+                    frec_quarters: 4,
+                });
+            }
+            let (at_bound, exact_tok) = find_boundary_match(&f_low, q_low);
+            if exact_tok || at_bound {
+                return Some(TieredHit {
+                    match_score: raw_s + 135,
+                    frec_quarters: 4,
+                });
+            }
+            if f_low.contains(q_low) {
+                return Some(TieredHit {
+                    match_score: raw_s + 90,
+                    frec_quarters: 4,
+                });
+            }
+            Some(TieredHit {
+                match_score: raw_s * 75 / 100,
+                frec_quarters: 2,
+            })
+        }
+        FieldRole::Secondary => {
+            let (at_bound, exact_tok) = find_boundary_match(&f_low, q_low);
+            if exact_tok {
+                return Some(TieredHit {
+                    match_score: raw_s * 85 / 100 + 115,
+                    frec_quarters: 4,
+                });
+            }
+            if at_bound || f_low.contains(q_low) {
+                return Some(TieredHit {
+                    match_score: raw_s * 80 / 100 + 60,
+                    frec_quarters: 2,
+                });
+            }
+            if is_short {
+                return None;
+            }
+            Some(TieredHit {
+                match_score: raw_s * 45 / 100,
+                frec_quarters: 0,
+            })
+        }
+        FieldRole::Tertiary => {
+            let (at_bound, exact_tok) = find_boundary_match(&f_low, q_low);
+            if exact_tok {
+                return Some(TieredHit {
+                    match_score: raw_s * 60 / 100 + 55,
+                    frec_quarters: 1,
+                });
+            }
+            if at_bound || f_low.contains(q_low) {
+                return Some(TieredHit {
+                    match_score: raw_s * 45 / 100 + 20,
+                    frec_quarters: 0,
+                });
+            }
+            if is_short {
+                return None;
+            }
+            Some(TieredHit {
+                match_score: raw_s * 30 / 100,
+                frec_quarters: 0,
+            })
+        }
+    }
+}
+
+fn score_tiered(
+    matcher: &mut Matcher,
+    pattern: &Pattern,
+    q: &str,
+    fields: &[(&str, FieldRole)],
+    frec_boost: i64,
+    provider_base: i64,
+) -> Option<i64> {
+    if pattern.atoms.is_empty() {
+        return Some(100 + provider_base + frec_boost);
+    }
+    let q_low = q.to_ascii_lowercase();
+    let mut best: Option<TieredHit> = None;
+    for &(text, role) in fields {
+        if let Some(hit) = score_single_field(matcher, pattern, &q_low, text, role) {
+            if best
+                .map(|b| hit.match_score > b.match_score)
+                .unwrap_or(true)
+            {
+                best = Some(hit);
+            }
+        }
+    }
+    best.map(|b| provider_base + b.match_score + (frec_boost * b.frec_quarters) / 4)
+}
+
 fn push_capped(dst: &mut Vec<SearchItem>, mut bucket: Vec<SearchItem>, cap: usize) {
     bucket.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
     bucket.truncate(cap);
@@ -435,35 +597,80 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
         }
         LauncherMode::Emoji => {
             for e in emoji::EMOJIS {
-                let hay = format!("{} {} {}", e.name, e.keywords, e.category);
-                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                    items.push(emoji::emoji_to_item(e, s + frec.boost(&format!("emoji:{}", e.glyph))));
+                let fb = frec.boost(&format!("emoji:{}", e.glyph));
+                if let Some(s) = score_tiered(
+                    &mut matcher,
+                    &pattern,
+                    q,
+                    &[
+                        (e.name, FieldRole::Primary),
+                        (e.keywords, FieldRole::Secondary),
+                        (e.category, FieldRole::Tertiary),
+                    ],
+                    fb,
+                    0,
+                ) {
+                    items.push(emoji::emoji_to_item(e, s));
                 }
             }
         }
         LauncherMode::Windows => {
             let wins = state.cached_windows.read().unwrap();
             for w in wins.iter() {
-                let hay = format!("{} {} {}", w.title, w.app_id, w.workspace);
-                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                    items.push(windows::window_to_item(w, &apps_idx, s + 300));
+                if let Some(s) = score_tiered(
+                    &mut matcher,
+                    &pattern,
+                    q,
+                    &[
+                        (&w.title, FieldRole::Primary),
+                        (&w.app_id, FieldRole::Secondary),
+                        (&w.workspace, FieldRole::Tertiary),
+                    ],
+                    0,
+                    300,
+                ) {
+                    items.push(windows::window_to_item(w, &apps_idx, s));
                 }
             }
         }
         LauncherMode::Apps => {
             for a in &apps_idx.apps {
-                let hay = format!("{} {} {} {}", a.name, a.generic_name, a.keywords, a.exec);
-                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                    items.push(apps::app_to_item(a, s + frec.boost(&format!("app:{}", a.id))));
+                let fb = frec.boost(&format!("app:{}", a.id));
+                if let Some(s) = score_tiered(
+                    &mut matcher,
+                    &pattern,
+                    q,
+                    &[
+                        (&a.name, FieldRole::Primary),
+                        (&a.keywords, FieldRole::Secondary),
+                        (&a.generic_name, FieldRole::Secondary),
+                        (&a.exec_bin, FieldRole::Secondary),
+                        (&a.comment, FieldRole::Tertiary),
+                    ],
+                    fb,
+                    0,
+                ) {
+                    items.push(apps::app_to_item(a, s));
                 }
             }
         }
         LauncherMode::Ssh => {
             let hosts = state.ssh_hosts.read().unwrap();
             for h in hosts.iter() {
-                let hay = format!("{} {} {}", h.alias, h.hostname, h.user);
-                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                    items.push(ssh::ssh_to_item(h, s + frec.boost(&format!("ssh:{}", h.alias))));
+                let fb = frec.boost(&format!("ssh:{}", h.alias));
+                if let Some(s) = score_tiered(
+                    &mut matcher,
+                    &pattern,
+                    q,
+                    &[
+                        (&h.alias, FieldRole::Primary),
+                        (&h.hostname, FieldRole::Secondary),
+                        (&h.user, FieldRole::Tertiary),
+                    ],
+                    fb,
+                    0,
+                ) {
+                    items.push(ssh::ssh_to_item(h, s));
                 }
             }
             if !q.is_empty() && hosts.iter().all(|h| h.alias != q) {
@@ -480,9 +687,19 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
         LauncherMode::Firefox => {
             let tabs = state.cached_tabs.read().unwrap();
             for t in tabs.iter() {
-                let hay = format!("{} {} {}", t.title, t.url, t.profile);
-                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                    items.push(firefox::fftab_to_item(t, s + 400));
+                if let Some(s) = score_tiered(
+                    &mut matcher,
+                    &pattern,
+                    q,
+                    &[
+                        (&t.title, FieldRole::Primary),
+                        (&t.url, FieldRole::Tertiary),
+                        (&t.profile, FieldRole::Tertiary),
+                    ],
+                    0,
+                    400,
+                ) {
+                    items.push(firefox::fftab_to_item(t, s));
                 }
             }
             items.extend(firefox::web_search_items(q, &cfg));
@@ -493,16 +710,34 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
                 items.push(commands::shell_run_item(q, 550));
             }
             for c in &cmd_idx.user_commands {
-                let hay = format!("{} {} {}", c.name, c.description, c.keywords);
-                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                    items.push(commands::command_to_item(c, s + 350 + frec.boost(&c.id)));
+                let fb = frec.boost(&c.id);
+                if let Some(s) = score_tiered(
+                    &mut matcher,
+                    &pattern,
+                    q,
+                    &[
+                        (&c.name, FieldRole::Primary),
+                        (&c.keywords, FieldRole::Secondary),
+                        (&c.description, FieldRole::Tertiary),
+                    ],
+                    fb,
+                    350,
+                ) {
+                    items.push(commands::command_to_item(c, s));
                 }
             }
             if !q.is_empty() {
                 let mut bin_hits = 0usize;
                 for bin in &cmd_idx.path_bins {
-                    if let Some(s) = fuzzy_score(&mut matcher, &pattern, bin) {
-                        items.push(commands::shell_run_item(bin, s + 120));
+                    if let Some(s) = score_tiered(
+                        &mut matcher,
+                        &pattern,
+                        q,
+                        &[(bin, FieldRole::Primary)],
+                        0,
+                        120,
+                    ) {
+                        items.push(commands::shell_run_item(bin, s));
                         bin_hits += 1;
                         if bin_hits >= 15 {
                             break;
@@ -517,17 +752,37 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
         LauncherMode::Vscode => {
             let ws = state.vscode.read().unwrap();
             for w in ws.iter() {
-                let hay = format!("{} {}", w.name, w.path);
-                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                    items.push(vscode::vscode_to_item(w, s + 250));
+                let fb = frec.boost(&format!("vscode:{}:{}", w.binary, w.path));
+                if let Some(s) = score_tiered(
+                    &mut matcher,
+                    &pattern,
+                    q,
+                    &[
+                        (&w.name, FieldRole::Primary),
+                        (&w.path, FieldRole::Tertiary),
+                    ],
+                    fb,
+                    250,
+                ) {
+                    items.push(vscode::vscode_to_item(w, s));
                 }
             }
         }
         LauncherMode::Power => {
             for p in power::POWER_ACTIONS {
-                let hay = format!("{} {} {}", p.title, p.subtitle, p.keywords);
-                if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                    items.push(power::power_to_item(p, s + 200));
+                if let Some(s) = score_tiered(
+                    &mut matcher,
+                    &pattern,
+                    q,
+                    &[
+                        (p.title, FieldRole::Primary),
+                        (p.keywords, FieldRole::Secondary),
+                        (p.subtitle, FieldRole::Tertiary),
+                    ],
+                    0,
+                    200,
+                ) {
+                    items.push(power::power_to_item(p, s));
                 }
             }
         }
@@ -546,10 +801,20 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
             if cfg.behavior.unified_has("windows") {
                 let mut win_bucket = Vec::new();
                 for w in state.cached_windows.read().unwrap().iter() {
-                    let hay = format!("{} {} {}", w.title, w.app_id, w.workspace);
-                    if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                        let boost = if q.is_empty() { 260 } else { 230 };
-                        win_bucket.push(windows::window_to_item(w, &apps_idx, s + boost));
+                    let boost = if q.is_empty() { 260 } else { 210 };
+                    if let Some(s) = score_tiered(
+                        &mut matcher,
+                        &pattern,
+                        q,
+                        &[
+                            (&w.title, FieldRole::Primary),
+                            (&w.app_id, FieldRole::Secondary),
+                            (&w.workspace, FieldRole::Tertiary),
+                        ],
+                        0,
+                        boost,
+                    ) {
+                        win_bucket.push(windows::window_to_item(w, &apps_idx, s));
                     }
                 }
                 push_capped(&mut items, win_bucket, if q.is_empty() { 12 } else { 8 });
@@ -559,10 +824,22 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
             if cfg.behavior.unified_has("apps") {
                 let mut app_bucket = Vec::new();
                 for a in &apps_idx.apps {
-                    let hay = format!("{} {} {} {}", a.name, a.generic_name, a.keywords, a.exec);
-                    if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                        let boost = 180 + frec.boost(&format!("app:{}", a.id));
-                        app_bucket.push(apps::app_to_item(a, s + boost));
+                    let fb = frec.boost(&format!("app:{}", a.id));
+                    if let Some(s) = score_tiered(
+                        &mut matcher,
+                        &pattern,
+                        q,
+                        &[
+                            (&a.name, FieldRole::Primary),
+                            (&a.keywords, FieldRole::Secondary),
+                            (&a.generic_name, FieldRole::Secondary),
+                            (&a.exec_bin, FieldRole::Secondary),
+                            (&a.comment, FieldRole::Tertiary),
+                        ],
+                        fb,
+                        170,
+                    ) {
+                        app_bucket.push(apps::app_to_item(a, s));
                     }
                 }
                 push_capped(&mut items, app_bucket, if q.is_empty() { 150 } else { 50 });
@@ -573,18 +850,36 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
                 let mut cmd_bucket = Vec::new();
                 let cmd_idx = state.commands.read().unwrap();
                 for c in &cmd_idx.user_commands {
-                    let hay = format!("{} {} {}", c.name, c.description, c.keywords);
-                    if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                        if !q.is_empty() || frec.boost(&c.id) > 0 {
-                            cmd_bucket.push(commands::command_to_item(c, s + 145 + frec.boost(&c.id)));
+                    let fb = frec.boost(&c.id);
+                    if !q.is_empty() || fb > 0 {
+                        if let Some(s) = score_tiered(
+                            &mut matcher,
+                            &pattern,
+                            q,
+                            &[
+                                (&c.name, FieldRole::Primary),
+                                (&c.keywords, FieldRole::Secondary),
+                                (&c.description, FieldRole::Tertiary),
+                            ],
+                            fb,
+                            135,
+                        ) {
+                            cmd_bucket.push(commands::command_to_item(c, s));
                         }
                     }
                 }
                 if q.chars().count() >= 2 {
                     let mut bin_hits = 0usize;
                     for bin in &cmd_idx.path_bins {
-                        if let Some(s) = fuzzy_score(&mut matcher, &pattern, bin) {
-                            cmd_bucket.push(commands::shell_run_item(bin, s + 85));
+                        if let Some(s) = score_tiered(
+                            &mut matcher,
+                            &pattern,
+                            q,
+                            &[(bin, FieldRole::Primary)],
+                            0,
+                            85,
+                        ) {
+                            cmd_bucket.push(commands::shell_run_item(bin, s));
                             bin_hits += 1;
                             if bin_hits >= 6 {
                                 break;
@@ -599,10 +894,19 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
             if cfg.behavior.unified_has("firefox") {
                 let mut tab_bucket = Vec::new();
                 for t in state.cached_tabs.read().unwrap().iter() {
-                    let hay = format!("{} {}", t.title, t.url);
-                    if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                        let boost = if q.is_empty() { 110 } else { 155 };
-                        tab_bucket.push(firefox::fftab_to_item(t, s + boost));
+                    let boost = if q.is_empty() { 110 } else { 145 };
+                    if let Some(s) = score_tiered(
+                        &mut matcher,
+                        &pattern,
+                        q,
+                        &[
+                            (&t.title, FieldRole::Primary),
+                            (&t.url, FieldRole::Tertiary),
+                        ],
+                        0,
+                        boost,
+                    ) {
+                        tab_bucket.push(firefox::fftab_to_item(t, s));
                     }
                 }
                 push_capped(&mut items, tab_bucket, if q.is_empty() { 6 } else { 8 });
@@ -625,9 +929,19 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
                 if cfg.behavior.unified_has("ssh") {
                     let mut ssh_bucket = Vec::new();
                     for h in state.ssh_hosts.read().unwrap().iter() {
-                        let hay = format!("{} {}", h.alias, h.hostname);
-                        if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                            ssh_bucket.push(ssh::ssh_to_item(h, s + 105));
+                        let fb = frec.boost(&format!("ssh:{}", h.alias));
+                        if let Some(s) = score_tiered(
+                            &mut matcher,
+                            &pattern,
+                            q,
+                            &[
+                                (&h.alias, FieldRole::Primary),
+                                (&h.hostname, FieldRole::Secondary),
+                            ],
+                            fb,
+                            110,
+                        ) {
+                            ssh_bucket.push(ssh::ssh_to_item(h, s));
                         }
                     }
                     push_capped(&mut items, ssh_bucket, 3);
@@ -637,9 +951,19 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
                 if cfg.behavior.unified_has("vscode") {
                     let mut code_bucket = Vec::new();
                     for w in state.vscode.read().unwrap().iter() {
-                        let hay = format!("{} {}", w.name, w.path);
-                        if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                            code_bucket.push(vscode::vscode_to_item(w, s + 95));
+                        let fb = frec.boost(&format!("vscode:{}:{}", w.binary, w.path));
+                        if let Some(s) = score_tiered(
+                            &mut matcher,
+                            &pattern,
+                            q,
+                            &[
+                                (&w.name, FieldRole::Primary),
+                                (&w.path, FieldRole::Tertiary),
+                            ],
+                            fb,
+                            135,
+                        ) {
+                            code_bucket.push(vscode::vscode_to_item(w, s));
                         }
                     }
                     push_capped(&mut items, code_bucket, 3);
@@ -649,12 +973,20 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
                 if cfg.behavior.unified_has("emoji") && q.chars().count() >= 2 {
                     let mut emoji_bucket = Vec::new();
                     for e in emoji::EMOJIS {
-                        let hay = format!("{} {} {}", e.name, e.keywords, e.category);
-                        if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                            emoji_bucket.push(emoji::emoji_to_item(
-                                e,
-                                s + 75 + frec.boost(&format!("emoji:{}", e.glyph)),
-                            ));
+                        let fb = frec.boost(&format!("emoji:{}", e.glyph));
+                        if let Some(s) = score_tiered(
+                            &mut matcher,
+                            &pattern,
+                            q,
+                            &[
+                                (e.name, FieldRole::Primary),
+                                (e.keywords, FieldRole::Secondary),
+                                (e.category, FieldRole::Tertiary),
+                            ],
+                            fb,
+                            65,
+                        ) {
+                            emoji_bucket.push(emoji::emoji_to_item(e, s));
                         }
                     }
                     push_capped(&mut items, emoji_bucket, 3);
@@ -664,9 +996,18 @@ pub fn query_fast(state: &AppState, base_mode: LauncherMode, raw_query: &str) ->
                 if cfg.behavior.unified_has("power") && q.chars().count() >= 3 {
                     let mut pwr_bucket = Vec::new();
                     for p in power::POWER_ACTIONS {
-                        let hay = format!("{} {}", p.title, p.keywords);
-                        if let Some(s) = fuzzy_score(&mut matcher, &pattern, &hay) {
-                            pwr_bucket.push(power::power_to_item(p, s + 90));
+                        if let Some(s) = score_tiered(
+                            &mut matcher,
+                            &pattern,
+                            q,
+                            &[
+                                (p.title, FieldRole::Primary),
+                                (p.keywords, FieldRole::Secondary),
+                            ],
+                            0,
+                            90,
+                        ) {
+                            pwr_bucket.push(power::power_to_item(p, s));
                         }
                     }
                     push_capped(&mut items, pwr_bucket, 2);
@@ -742,14 +1083,14 @@ pub fn execute_item(state: &AppState, item: &SearchItem, action: &str) -> Result
         "emoji" => emoji::execute_emoji(&item.payload)?,
         "ssh" => ssh::execute_ssh(&item.payload, action, &cfg.terminal)?,
         "commands" => commands::execute_command(&item.payload, action, &cfg.terminal)?,
-        "files" => files::execute_file(&item.payload, action, &cfg.terminal)?,
+        "files" => files::execute_file(&item.payload, action, &cfg.terminal, &cfg.vscode_binary)?,
         "vscode" => vscode::execute_vscode(&item.payload, action)?,
         "power" => power::execute_power(&item.payload)?,
         "dmenu" => {
-            if matches!(action, "folder" | "terminal" | "copy")
+            if matches!(action, "folder" | "terminal" | "copy" | "vscode")
                 && (item.payload.starts_with('/') || item.payload.starts_with("~/"))
             {
-                files::execute_file(&item.payload, action, &cfg.terminal)?
+                files::execute_file(&item.payload, action, &cfg.terminal, &cfg.vscode_binary)?
             } else {
                 ExecOutcome::DmenuPrint(item.payload.clone())
             }
@@ -804,6 +1145,85 @@ mod tests {
         assert!(!providers.contains("clipboard"));
         assert!(!Config::default().behavior.unified_has("clipboard"));
         assert!(!Config::default().behavior.unified_include_dirs);
+    }
+
+    #[test]
+    fn mux_and_dotfiles_ranking_prefer_intended_matches() {
+        let state = AppState::new(Config::default());
+        *state.apps.write().unwrap() = apps::AppIndex {
+            apps: vec![
+                apps::DesktopApp {
+                    id: "spotify.desktop".into(),
+                    name: "Spotify".into(),
+                    generic_name: "Music Player".into(),
+                    comment: String::new(),
+                    exec: r#"CEFSHIM_PATCHES="/home/laperex/.local/share/cefshim/cefshim.patch" spotify --uri=%u"#.into(),
+                    exec_bin: apps::extract_exec_commands(
+                        r#"CEFSHIM_PATCHES="/home/laperex/.local/share/cefshim/cefshim.patch" spotify --uri=%u"#,
+                    ),
+                    icon: "spotify".into(),
+                    keywords: String::new(),
+                    wm_class: "spotify".into(),
+                    terminal: false,
+                    desktop_path: String::new(),
+                },
+                apps::DesktopApp {
+                    id: "legion-mux-dgpu.desktop".into(),
+                    name: "Switch GPU: Dedicated (dGPU / NVIDIA)".into(),
+                    generic_name: "GPU Mode Switcher".into(),
+                    comment: "Switch Lenovo Legion hardware MUX to Dedicated NVIDIA GPU".into(),
+                    exec: r#"foot -H -T "Legion GPU Switch: dGPU" legion-mux dgpu"#.into(),
+                    exec_bin: apps::extract_exec_commands(
+                        r#"foot -H -T "Legion GPU Switch: dGPU" legion-mux dgpu"#,
+                    ),
+                    icon: "nvidia".into(),
+                    keywords: "gpu;mux;nvidia;dgpu;".into(),
+                    wm_class: String::new(),
+                    terminal: false,
+                    desktop_path: String::new(),
+                },
+            ],
+            wm_icon_map: HashMap::new(),
+        };
+        *state.commands.write().unwrap() = commands::CommandIndex {
+            user_commands: vec![commands::CommandEntry {
+                id: "script:system-sync".into(),
+                name: "system-sync".into(),
+                description: "system-sync - Continuously mirror tracked root (/) files into ~/.dotfiles/.root".into(),
+                exec: "'/home/laperex/.local/bin/system-sync'".into(),
+                icon: "utilities-terminal".into(),
+                keywords: "script bin system-sync".into(),
+                terminal: false,
+                source: "script",
+            }],
+            path_bins: Vec::new(),
+        };
+        *state.vscode.write().unwrap() = vec![vscode::VscodeWorkspace {
+            name: ".dotfiles".into(),
+            path: "/home/laperex/.dotfiles".into(),
+            binary: "code-insiders",
+        }];
+        {
+            let mut f = state.frecency.write().unwrap();
+            f.counts.insert("app:spotify.desktop".into(), 25);
+            f.counts
+                .insert("vscode:code-insiders:/home/laperex/.dotfiles".into(), 22);
+        }
+        state.apps_loaded.store(true, Ordering::Release);
+        *state.commands_at.write().unwrap() = Some(Instant::now());
+        state.vscode_loaded.store(true, Ordering::Release);
+        state.frecency_loaded.store(true, Ordering::Release);
+
+        let (_m, _q, mux_items) = query_fast(&state, LauncherMode::All, "mux");
+        assert!(!mux_items.is_empty());
+        assert_eq!(mux_items[0].id, "app:legion-mux-dgpu.desktop");
+
+        let (_m, _q, dot_items) = query_fast(&state, LauncherMode::All, ".dotfiles");
+        assert!(!dot_items.is_empty());
+        assert_eq!(
+            dot_items[0].id,
+            "vscode:code-insiders:/home/laperex/.dotfiles"
+        );
     }
 
     #[test]

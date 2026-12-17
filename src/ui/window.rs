@@ -40,6 +40,7 @@ pub struct KronoUi {
     pub items: RefCell<Vec<SearchItem>>,
     pub action_drawer_open: Cell<bool>,
     pub selected_action_idx: Cell<usize>,
+    pub user_moved_selection: Cell<bool>,
     pub tex_cache: RefCell<HashMap<String, gdk::Texture>>,
     pub icon_name_cache: RefCell<HashMap<String, String>>,
     pub icon_paintable_cache: RefCell<HashMap<String, gdk::Paintable>>,
@@ -158,7 +159,9 @@ impl KronoUi {
         let factory = SignalListItemFactory::new();
         let list_view = ListView::new(Some(selection.clone()), Some(factory.clone()));
         list_view.add_css_class("krono-list");
-        list_view.set_single_click_activate(true);
+        // Disable GTK4 single-click-activate (which enables select-on-hover and steals keyboard focus/selection)
+        list_view.set_single_click_activate(false);
+        list_view.set_focusable(false);
 
         let scroll = ScrolledWindow::new();
         scroll.add_css_class("krono-scroll");
@@ -228,6 +231,7 @@ impl KronoUi {
             items: RefCell::new(Vec::new()),
             action_drawer_open: Cell::new(false),
             selected_action_idx: Cell::new(0),
+            user_moved_selection: Cell::new(false),
             tex_cache: RefCell::new(HashMap::new()),
             icon_name_cache: RefCell::new(HashMap::new()),
             icon_paintable_cache: RefCell::new(HashMap::new()),
@@ -306,6 +310,7 @@ impl KronoUi {
         let ph = mode.placeholder();
         self.entry
             .set_placeholder_text(if ph.is_empty() { None } else { Some(ph) });
+        self.user_moved_selection.set(false);
         self.entry.set_text(&q_text);
         self.entry.set_position(-1);
 
@@ -384,6 +389,16 @@ impl KronoUi {
     }
 
     pub fn refresh_results(&self) {
+        self.user_moved_selection.set(false);
+        self.refresh_results_inner(true);
+    }
+
+    pub fn refresh_results_live(&self) {
+        let reset = !self.user_moved_selection.get();
+        self.refresh_results_inner(reset);
+    }
+
+    fn refresh_results_inner(&self, reset_selection: bool) {
         let raw = self.entry.text().to_string();
         let seq = self.query_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let (eff_mode, sub_query, results) = query_fast(&self.state, self.base_mode.get(), &raw);
@@ -407,7 +422,7 @@ impl KronoUi {
             self.mode_badge.set_visible(true);
         }
 
-        self.apply_items(results, true);
+        self.apply_items(results, reset_selection);
 
         // Kick off non-blocking background fd / places.sqlite search when relevant
         let need_async = eff_mode == LauncherMode::Files
@@ -492,7 +507,7 @@ impl KronoUi {
         }
         merged.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
         merged.truncate(max_res);
-        self.apply_items(merged, false);
+        self.apply_items(merged, !self.user_moved_selection.get());
     }
 
     pub fn sync_selection_ui(&self) {
@@ -711,10 +726,12 @@ fn setup_layer_shell(window: &ApplicationWindow, cfg: &crate::config::Config) {
 
 fn setup_factory(factory: &SignalListItemFactory, ui: &Rc<KronoUi>) {
     let icon_sz = ui.state.cfg.read().unwrap().window.icon_size.clamp(16, 48);
+    let ui_weak_setup = Rc::downgrade(ui);
     factory.connect_setup(move |_, obj| {
         let Some(list_item) = obj.downcast_ref::<gtk4::ListItem>() else {
             return;
         };
+        list_item.set_focusable(false);
         let row = GtkBox::new(Orientation::Horizontal, 0);
         row.add_css_class("krono-row");
 
@@ -754,6 +771,30 @@ fn setup_factory(factory: &SignalListItemFactory, ui: &Rc<KronoUi>) {
         row.append(&glyph_lbl);
         row.append(&text_col);
         row.append(&badge_lbl);
+
+        let click = gtk4::GestureClick::new();
+        click.set_button(1);
+        let ui_weak = ui_weak_setup.clone();
+        let li_weak = list_item.downgrade();
+        let row_weak = row.downgrade();
+        click.connect_released(move |gesture, _, x, y| {
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+            let (Some(u), Some(li), Some(r)) =
+                (ui_weak.upgrade(), li_weak.upgrade(), row_weak.upgrade())
+            else {
+                return;
+            };
+            if x < 0.0 || y < 0.0 || x > r.width() as f64 || y > r.height() as f64 {
+                return;
+            }
+            let pos = li.position();
+            if pos != gtk4::INVALID_LIST_POSITION {
+                u.user_moved_selection.set(true);
+                u.selection.set_selected(pos);
+                u.execute_selected(None);
+            }
+        });
+        row.add_controller(click);
 
         list_item.set_child(Some(&row));
     });
@@ -1118,6 +1159,20 @@ fn setup_signals(ui: &Rc<KronoUi>) {
             }
         }
 
+        if alt && (key == gdk::Key::v || key == gdk::Key::V) {
+            let sel = u.selection.selected() as usize;
+            let has_vscode = u
+                .items
+                .borrow()
+                .get(sel)
+                .map(|it| it.actions.iter().any(|a| a.id == "vscode"))
+                .unwrap_or(false);
+            if has_vscode {
+                u.execute_selected(Some("vscode"));
+                return glib::Propagation::Stop;
+            }
+        }
+
         if alt && (key == gdk::Key::d || key == gdk::Key::D || key == gdk::Key::Delete) {
             let sel = u.selection.selected() as usize;
             let prov = u
@@ -1185,9 +1240,11 @@ fn move_selection(ui: &KronoUi, delta: i32) {
     }
     let cur = ui.selection.selected() as i32;
     let next = (cur + delta).rem_euclid(total as i32) as u32;
+    ui.user_moved_selection.set(true);
     ui.selection.set_selected(next);
     ui.list_view
         .scroll_to(next, ListScrollFlags::NONE, None);
+    ui.entry.grab_focus();
 }
 
 fn start_theme_watcher(ui: &Rc<KronoUi>) {
@@ -1246,7 +1303,7 @@ fn start_async_merger(ui: &Rc<KronoUi>) {
             .and_then(|mut slot| slot.take());
         if let Some(lseq) = live_ready {
             if lseq == u.live_seq.load(Ordering::SeqCst) {
-                u.refresh_results();
+                u.refresh_results_live();
             }
         }
         let pending = u

@@ -89,6 +89,7 @@ pub fn query_files(raw: &str, explicit_mode: bool, cfg: &Config) -> Vec<SearchIt
 }
 
 pub fn path_to_item(path_str: &str, score: i64) -> SearchItem {
+    let expanded = expand_tilde(path_str);
     let p = PathBuf::from(path_str);
     let name = p
         .file_name()
@@ -106,7 +107,7 @@ pub fn path_to_item(path_str: &str, score: i64) -> SearchItem {
         ext.as_str(),
         "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "flv" | "wmv" | "ts"
     );
-    let is_dir_hint = path_str.ends_with('/') || (ext.is_empty() && p.is_dir());
+    let is_dir_hint = path_str.ends_with('/') || expanded.is_dir();
 
     let icon = if is_dir_hint {
         IconSource::ThemeName("folder".into())
@@ -156,6 +157,16 @@ pub fn path_to_item(path_str: &str, score: i64) -> SearchItem {
                 id: "folder".into(),
                 label: "Open Folder".into(),
                 shortcut: "Alt+O".into(),
+                closes_launcher: true,
+            },
+            ActionSpec {
+                id: "vscode".into(),
+                label: if is_dir_hint {
+                    "Open in VS Code".into()
+                } else {
+                    "Open Folder in VS Code".into()
+                },
+                shortcut: "Alt+V".into(),
                 closes_launcher: true,
             },
             ActionSpec {
@@ -268,11 +279,27 @@ fn list_dir_preview(p: &Path) -> Option<String> {
     }
 }
 
-pub fn execute_file(payload: &str, action: &str, terminal: &str) -> Result<ExecOutcome, String> {
+pub fn execute_file(
+    payload: &str,
+    action: &str,
+    terminal: &str,
+    vscode_binary: &str,
+) -> Result<ExecOutcome, String> {
     let p = expand_tilde(payload);
     let resolved = p.to_string_lossy().to_string();
     if action == "copy" {
         return Ok(ExecOutcome::CopyText(resolved));
+    }
+    if action == "vscode" {
+        let dir = if p.is_dir() {
+            p.clone()
+        } else {
+            p.parent().map(PathBuf::from).unwrap_or_else(|| p.clone())
+        };
+        let (bin, _) = crate::providers::vscode::resolve_vscode_target(vscode_binary);
+        let cmd = format!("{bin} '{}'", dir.to_string_lossy().replace('\'', "'\\''"));
+        crate::util::spawn_detached_shell(&cmd)?;
+        return Ok(ExecOutcome::Close);
     }
     if action == "folder" {
         let dir = if p.is_dir() {
@@ -325,6 +352,13 @@ mod tests {
     fn file_actions_include_open_folder_and_binary_hides_preview() {
         let item = path_to_item("/bin/ls", 100);
         assert!(item.actions.iter().any(|a| a.id == "folder"));
+        let file_vscode = item.actions.iter().find(|a| a.id == "vscode").expect("file vscode action");
+        assert_eq!(file_vscode.label, "Open Folder in VS Code");
+
+        let dir_item = path_to_item("/tmp", 100);
+        assert_eq!(dir_item.badge, "DIR");
+        let dir_vscode = dir_item.actions.iter().find(|a| a.id == "vscode").expect("dir vscode action");
+        assert_eq!(dir_vscode.label, "Open in VS Code");
 
         // Non-text binary ELF file has no preview
         let prev = resolve_file_preview("/bin/ls");

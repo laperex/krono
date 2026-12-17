@@ -11,6 +11,7 @@ pub struct DesktopApp {
     pub generic_name: String,
     pub comment: String,
     pub exec: String,
+    pub exec_bin: String,
     pub icon: String,
     pub keywords: String,
     pub wm_class: String,
@@ -171,18 +172,128 @@ pub fn parse_desktop_file(path: &Path, id: &str) -> Option<DesktopApp> {
         return None;
     }
 
+    let cleaned_exec = strip_field_codes(&exec);
+    let exec_bin = extract_exec_commands(&cleaned_exec);
+
     Some(DesktopApp {
         id: id.to_string(),
         name,
         generic_name,
         comment,
-        exec: strip_field_codes(&exec),
+        exec: cleaned_exec,
+        exec_bin,
         icon,
         keywords,
         wm_class,
         terminal,
         desktop_path: path.to_string_lossy().to_string(),
     })
+}
+
+/// Extracts executable binary basename(s) from a desktop `Exec=` line without env vars or directory paths.
+pub fn extract_exec_commands(exec: &str) -> String {
+    let tokens = split_shell_words(exec);
+    let mut bins: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+
+    // Skip leading VAR=value assignments and wrapper commands
+    while idx < tokens.len() {
+        let t = &tokens[idx];
+        if let Some((k, _)) = t.split_once('=') {
+            if !k.is_empty()
+                && k.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                idx += 1;
+                continue;
+            }
+        }
+        let base = Path::new(t)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(t.as_str());
+        if matches!(base, "env" | "nohup" | "setsid" | "dbus-launch") {
+            idx += 1;
+            continue;
+        }
+        if !base.is_empty() {
+            bins.push(base.to_string());
+        }
+        idx += 1;
+        break;
+    }
+
+    // If wrapped in a terminal emulator, also pick the wrapped command basename (skip terminal flags & titles)
+    if let Some(first) = bins.first().cloned() {
+        if matches!(
+            first.as_str(),
+            "foot" | "alacritty" | "kitty" | "wezterm" | "ghostty" | "xterm" | "sh" | "bash"
+        ) {
+            let mut skip_next = false;
+            for t in tokens.iter().skip(idx) {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if matches!(t.as_str(), "-T" | "--title" | "--class" | "-a" | "--app-id" | "-c" | "-o") {
+                    skip_next = true;
+                    continue;
+                }
+                if t.starts_with('-') || t.contains('=') {
+                    continue;
+                }
+                let base = Path::new(t)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(t.as_str());
+                if !base.is_empty() && base != first {
+                    bins.push(base.to_string());
+                }
+            }
+        }
+    }
+
+    bins.join(" ")
+}
+
+fn split_shell_words(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+
+    for ch in input.chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escape = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 pub fn strip_field_codes(exec: &str) -> String {
@@ -286,6 +397,19 @@ mod tests {
     fn strip_codes_works() {
         assert_eq!(strip_field_codes("firefox %u"), "firefox");
         assert_eq!(strip_field_codes("code --new-window %F"), "code --new-window");
-        assert_eq!(strip_field_codes("env FOO=100%% bar %f"), "env FOO=100% bar");
+        assert_eq!(
+            strip_field_codes("env FOO=100%% bar %f"),
+            "env FOO=100% bar"
+        );
+        assert_eq!(
+            extract_exec_commands(
+                r#"CEFSHIM_PATCHES="/home/laperex/.local/share/cefshim.patch" spotify --uri=%u"#
+            ),
+            "spotify"
+        );
+        assert_eq!(
+            extract_exec_commands(r#"foot -H -T "Legion GPU Switch: dGPU" legion-mux dgpu"#),
+            "foot legion-mux dgpu"
+        );
     }
 }
